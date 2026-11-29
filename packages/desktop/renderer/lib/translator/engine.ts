@@ -29,6 +29,11 @@ export interface TranslatorConfig {
     // Where the text of the screen is (fractions of the stream area): the whole screen is then read piece by piece, each piece
     // enlarged like a window of its own, instead of in one go (small text is lost when a whole screen is read at once)
     tiles?: Region[];
+    // Lines take turns (unless this is false): a line stays for a reading time and a new one waits behind it. A message
+    // at the side of the screen does not: a new text replaces the shown one at once, a text that is gone is not held
+    queue?: boolean;
+    // A new text is believed at its first reading also in a 'task' window (a message that has just appeared, or changes)
+    firstRead?: boolean;
 }
 
 /** One piece of text of the interface (a line, or a few lines that belong together) with its translation. */
@@ -151,6 +156,9 @@ const MOTION_PATIENCE_MS = 6000
 const RECENT_MOTION_MS = 2000
 const SHORT_TEXT = 6
 const PENDING_MS = 6000
+// A text that waits for its second reading while the rest of the window is shown gets that reading soon, this many times
+// in a row at most (a living background is read differently every time)
+const MAX_CONFIRM_READS = 3
 
 // Text that differs from what is shown in the same place, while the text pixels changed less than this since the last
 // read, must be read twice before it replaces the shown text (a living background makes the reader misread)
@@ -681,6 +689,8 @@ interface ShownSegment extends TranslatedSegment {
     missed: number;
     // When it was put on screen (or into the queue)
     shownAt: number;
+    // Whole screen only: the text pixels the plate follows
+    ink?: PlateInk;
 }
 
 /** A copy of the window at one moment, waiting for the reader. */
@@ -719,6 +729,214 @@ function sameSnapshot(a: Snapshot, b: Snapshot): boolean {
         }
     }
     return true
+}
+
+// Pieces of one text are this close (in rows of letters) at most
+const PIECE_GAP = 0.9
+const SENTENCE_END = /[.!?:…»"”]$/
+
+// Are two words the same, give or take a misread letter?
+function sameWord(a: string, b: string): boolean {
+    if(a === b){
+        return true
+    }
+    if(a.length < 4 || Math.abs(a.length - b.length) > 1){
+        return false
+    }
+    let start = 0
+    while(start < a.length && a[start] === b[start]){
+        start++
+    }
+    let end = 0
+    while(end < Math.min(a.length, b.length) - start && a[a.length - 1 - end] === b[b.length - 1 - end]){
+        end++
+    }
+    return start + end >= Math.max(a.length, b.length) - 1
+}
+
+function pieceWords(text: string): string[] {
+    return text.split(/\s+/).map(word => normalizeText(word).replace(NOT_ALNUM, '')).filter(word => word !== '')
+}
+
+// The share of the words of `part` that are in `whole`
+function wordsInside(part: string[], whole: string[]): number {
+    return part.length === 0 ? 0 : part.filter(word => whole.some(other => sameWord(word, other))).length / part.length
+}
+
+// Two pieces of the screen that belong to one text, put together; null when they are two texts
+function joinTwo<T extends { text: string; rect: Region; lineHeight: number }>(upper: T, lower: T): T | null {
+    const row = Math.min(upper.lineHeight, lower.lineHeight)
+    const across = Math.min(upper.rect.x + upper.rect.w, lower.rect.x + lower.rect.w) - Math.max(upper.rect.x, lower.rect.x)
+    const gap = lower.rect.y - (upper.rect.y + upper.rect.h)
+    if(across < 0.5 * Math.min(upper.rect.w, lower.rect.w) || Math.max(upper.lineHeight, lower.lineHeight) > row * 1.5 || gap > row * PIECE_GAP){
+        return null
+    }
+
+    const x = Math.min(upper.rect.x, lower.rect.x)
+    const y = Math.min(upper.rect.y, lower.rect.y)
+    const rect = { x, y, w: Math.max(upper.rect.x + upper.rect.w, lower.rect.x + lower.rect.w) - x, h: Math.max(upper.rect.y + upper.rect.h, lower.rect.y + lower.rect.h) - y }
+
+    if(gap < -row * 0.3){
+        const first = pieceWords(upper.text)
+        const second = pieceWords(lower.text)
+        // The same lines read twice: the reading with more words stays
+        if(second.length <= first.length && wordsInside(second, first) >= 0.7){
+            return { ...upper, rect }
+        }
+        if(first.length <= second.length && wordsInside(first, second) >= 0.7){
+            return { ...lower, rect }
+        }
+
+        // The end of one is the start of the other
+        const raw = lower.text.split(/\s+/)
+        for(let count = Math.min(first.length, second.length) - 1; count > 0; count--){
+            const same = second.slice(0, count).every((word, index) => sameWord(word, first[first.length - count + index]))
+            if(same && (count >= 2 || second[0].length >= 5)){
+                return { ...upper, rect, text: upper.text + ' ' + raw.slice(count).join(' ') }
+            }
+        }
+    }
+
+    // A sentence that goes on in the next piece
+    if(gap > -row * 0.6 && Math.abs(upper.rect.x - lower.rect.x) < row * 1.5 && !SENTENCE_END.test(upper.text) && LOWER_START.test(lower.text)){
+        return { ...upper, rect, text: upper.text + ' ' + lower.text }
+    }
+    return null
+}
+
+/**
+ * The whole screen is read piece by piece, and neighbouring pieces overlap or cut a paragraph in two: lines that were
+ * read twice are kept once, and the parts of one sentence are one text again (one text, one plate).
+ */
+export function joinPieces<T extends { text: string; rect: Region; lineHeight: number }>(pieces: T[]): T[] {
+    const joined: T[] = []
+    for(const next of pieces.slice().sort((a, b) => a.rect.y - b.rect.y || a.rect.x - b.rect.x)){
+        let merged = false
+        for(let index = joined.length - 1; index >= 0 && !merged; index--){
+            const together = joinTwo(joined[index], next)
+            if(together !== null){
+                joined[index] = together
+                merged = true
+            }
+        }
+        if(!merged){
+            joined.push(next)
+        }
+    }
+    return joined
+}
+
+// A plate of the whole screen follows its text: some of its text pixels (coarse picture) and where they have gone since
+interface PlateInk {
+    polarity: Polarity;
+    // x, y, x, y ... in the coarse picture of that size
+    points: number[];
+    width: number;
+    height: number;
+    atX: number;
+    atY: number;
+    // In how many looks in a row the text was not found anywhere near
+    lost: number;
+}
+
+const PLATE_POINTS = 300
+// A text moves at most this far between two looks (pixels of the coarse picture): a menu slides up or down more often
+const PLATE_REACH_X = 24
+const PLATE_REACH_Y = 40
+// This much of the pixels at their place: the text has not moved
+const PLATE_STILL = 0.8
+// A new place needs this much of the pixels, and clearly more than the old one
+const PLATE_FOUND = 0.55
+const PLATE_GAIN = 0.15
+// Less than this anywhere near, this many looks in a row: the text is gone
+const PLATE_GONE = 0.3
+const PLATE_GONE_LOOKS = 2
+
+/** The text pixels of a line: of the colour that makes up the smaller, text-like part of its box. */
+function plateInk(fines: Partial<Record<Polarity, Uint8Array>>, width: number, height: number, box: { x0: number; y0: number; x1: number; y1: number }): PlateInk | undefined {
+    const x0 = Math.max(0, Math.floor(box.x0))
+    const y0 = Math.max(0, Math.floor(box.y0))
+    const x1 = Math.min(width - 1, Math.ceil(box.x1))
+    const y1 = Math.min(height - 1, Math.ceil(box.y1))
+    const area = Math.max(1, (x1 - x0 + 1) * (y1 - y0 + 1))
+
+    let best: { polarity: Polarity; pixels: number[]; off: number } | undefined
+    for(const polarity of ['light', 'dark'] as Polarity[]){
+        const mask = fines[polarity]
+        if(mask === undefined){
+            continue
+        }
+        const pixels: number[] = []
+        for(let y = y0; y <= y1; y++){
+            for(let x = x0; x <= x1; x++){
+                if(mask[y * width + x] === 1){
+                    pixels.push(y * width + x)
+                }
+            }
+        }
+        const share = pixels.length / area
+        const off = Math.abs(share - 0.2)
+        if(pixels.length >= MIN_HELD_INK && share >= 0.03 && share <= 0.55 && (best === undefined || off < best.off)){
+            best = { polarity, pixels, off }
+        }
+    }
+    if(best === undefined){
+        return undefined
+    }
+
+    const step = Math.max(1, Math.floor(best.pixels.length / PLATE_POINTS))
+    const points: number[] = []
+    for(let i = 0; i < best.pixels.length; i += step){
+        points.push(best.pixels[i] % width, Math.floor(best.pixels[i] / width))
+    }
+    return { polarity: best.polarity, points, width, height, atX: 0, atY: 0, lost: 0 }
+}
+
+// The share of the pixels of a text that are text pixels at this offset
+function inkShare(ink: PlateInk, mask: Uint8Array, dx: number, dy: number, every: number): number {
+    let seen = 0
+    let found = 0
+    for(let i = 0; i < ink.points.length; i += 2 * every){
+        const x = ink.points[i] + dx
+        const y = ink.points[i + 1] + dy
+        seen++
+        if(x >= 0 && y >= 0 && x < ink.width && y < ink.height && mask[y * ink.width + x] === 1){
+            found++
+        }
+    }
+    return seen === 0 ? 0 : found / seen
+}
+
+/** Where the pixels of a text are now: at their place, or at the best place near it. */
+function findInk(ink: PlateInk, mask: Uint8Array): { x: number; y: number; share: number; here: number } {
+    const here = inkShare(ink, mask, ink.atX, ink.atY, 1)
+    if(here >= PLATE_STILL){
+        return { x: ink.atX, y: ink.atY, share: here, here }
+    }
+
+    // A first pass with a few of the pixels, then the best places with all of them
+    const places: Array<{ x: number; y: number; rough: number }> = []
+    let floor = 0
+    for(let dy = -PLATE_REACH_Y; dy <= PLATE_REACH_Y; dy++){
+        for(let dx = -PLATE_REACH_X; dx <= PLATE_REACH_X; dx++){
+            const rough = inkShare(ink, mask, ink.atX + dx, ink.atY + dy, 4)
+            if(places.length < 12 || rough > floor){
+                places.push({ x: ink.atX + dx, y: ink.atY + dy, rough })
+                places.sort((a, b) => b.rough - a.rough)
+                places.length = Math.min(places.length, 12)
+                floor = places[places.length - 1].rough
+            }
+        }
+    }
+
+    let best = { x: ink.atX, y: ink.atY, share: here, here }
+    for(const place of places){
+        const share = inkShare(ink, mask, place.x, place.y, 1)
+        if(share > best.share){
+            best = { x: place.x, y: place.y, share, here }
+        }
+    }
+    return best
 }
 
 // New text that waits for a second reading before it is translated
@@ -795,6 +1013,13 @@ export default class TranslatorEngine {
     _working = false
     _activeUntil = 0
     _taskMode = false
+    // Do the lines of this window take turns (see TranslatorConfig.queue)?
+    _queued = true
+    // How many readings in a row have left a text waiting, and whether the next one is wanted for it
+    _confirmReads = 0
+    _confirmWanted = false
+    // The coarse picture of the last look (whole screen): new plates are put where their text is by then
+    _lastFine: { fines: Partial<Record<Polarity, Uint8Array>>; width: number; height: number } | null = null
     _heavy = false
     _hasReadMask = false
     _lastReadAt = 0
@@ -875,6 +1100,9 @@ export default class TranslatorEngine {
         this._sameCount = 0
         this._retryAt = 0
         this._pending = []
+        this._confirmReads = 0
+        this._confirmWanted = false
+        this._lastFine = null
         this._unstableTicks = 0
         this._unstableSince = 0
         this._lastUnstableAt = 0
@@ -928,6 +1156,11 @@ export default class TranslatorEngine {
         return TICK_MS
     }
 
+    /** How long a shown line stays for the player to read it: not at all in a window without turns (see TranslatorConfig.queue). */
+    _readingTime(segment: { translated: string }): number {
+        return this._queued ? readingTime(segment, this._queue.length) : 0
+    }
+
     /** Hides the translation. Unless `force` is set, lines that have not been on screen long enough to be read stay. */
     _clearShown(force = true) {
         this._held = []
@@ -936,7 +1169,7 @@ export default class TranslatorEngine {
             this._queue = []
         } else if(this._shown.length > 0) {
             const now = Date.now()
-            const young = this._shown.filter(segment => now - segment.shownAt < readingTime(segment, this._queue.length))
+            const young = this._shown.filter(segment => now - segment.shownAt < this._readingTime(segment))
             if(young.length > 0){
                 if(young.length < this._shown.length){
                     this._shown = young
@@ -975,7 +1208,7 @@ export default class TranslatorEngine {
         }
 
         const old = this._shown.find(segment => overlapShare(segment.rect, next.rect) > 0.5)
-        if(old !== undefined && now - old.shownAt < readingTime(old, this._queue.length)){
+        if(old !== undefined && now - old.shownAt < this._readingTime(old)){
             return
         }
 
@@ -1019,6 +1252,7 @@ export default class TranslatorEngine {
         const taskMode = config.mode === 'task'
         const fullScreen = config.fullScreen === true
         this._taskMode = taskMode
+        this._queued = config.queue !== false
 
         // The window was moved: start over
         const identity = [config.fit, config.color, config.epoch ?? 0].join('|')
@@ -1084,6 +1318,25 @@ export default class TranslatorEngine {
                 }
             })
         const present = candidates.filter(candidate => candidate.coverage >= MIN_COVERAGE && candidate.coverage <= MAX_COVERAGE)
+
+        if(fullScreen){
+            const fines: Partial<Record<Polarity, Uint8Array>> = {}
+            candidates.forEach((candidate) => { fines[candidate.polarity] = candidate.fine })
+            this._lastFine = { fines, width, height }
+            const followed = this._followPlates(this._shown, true, source, box, config.fit)
+            this._shown = followed.segments
+            if(followed.gone){
+                // What was there has changed: it is read again soon
+                this._sameCount = 0
+            }
+            if(followed.moved || followed.gone){
+                if(this._shown.length > 0){
+                    this._emit(this._shown)
+                } else {
+                    this._options.onResult(null)
+                }
+            }
+        }
 
         if(present.length === 0){
             this._prevMask = {}
@@ -1241,7 +1494,7 @@ export default class TranslatorEngine {
             if(keepsMoving && this._shown.length > 0){
                 // A subtitle does not hang in the air when the camera turns (a cut after the line is spoken):
                 // it stays until it has been read. Text of the game world is hidden.
-                const stay = this._shown.filter(segment => segment.centered && now - segment.shownAt < readingTime(segment, this._queue.length))
+                const stay = this._shown.filter(segment => segment.centered && now - segment.shownAt < this._readingTime(segment))
                 const leaving = this._shown.filter(segment => stay.indexOf(segment) < 0)
                 if(leaving.length > 0){
                     this._held = leaving
@@ -1279,6 +1532,11 @@ export default class TranslatorEngine {
             recheck = false
         }
 
+        // A new text next to a shown one waits to be seen twice: the picture stays the same, so it is asked for here
+        if(this._confirmWanted && idle){
+            recheck = true
+        }
+
         if((!changed && !recheck) || now < this._retryAt || now - this._lastReadAt < minGap){
             return
         }
@@ -1314,6 +1572,7 @@ export default class TranslatorEngine {
         }
 
         this._lastReadAt = now
+        this._confirmWanted = false
         this._readMask = {}
         this._readProfile = {}
         this._readFine = {}
@@ -1339,6 +1598,48 @@ export default class TranslatorEngine {
             this._shown = move(this._shown)
             this._emit(this._shown)
         }
+    }
+
+    /**
+     * Whole screen: a menu that moves (it slides in, it sways with the camera) is read only now and then, so every plate
+     * follows its own text pixels in between. With `drop`, a plate whose text is nowhere near any more goes.
+     */
+    _followPlates(segments: ShownSegment[], drop: boolean, source: SourceRect, box: { width: number; height: number }, fit: FitMode): { segments: ShownSegment[]; moved: boolean; gone: boolean } {
+        const video = this._options.getVideo()
+        const latest = this._lastFine
+        let moved = false
+        let gone = false
+        if(video === null || latest === null){
+            return { segments, moved, gone }
+        }
+
+        const toScreen = (x: number, y: number) => videoRectToScreen(video.videoWidth, video.videoHeight, box.width, box.height, fit, { x, y, w: 0, h: 0 })
+        const origin = toScreen(source.sx, source.sy)
+        const next: ShownSegment[] = []
+        for(const segment of segments){
+            const ink = segment.ink
+            const mask = ink === undefined ? undefined : latest.fines[ink.polarity]
+            if(ink === undefined || mask === undefined || ink.width !== latest.width || ink.height !== latest.height){
+                next.push(segment)
+                continue
+            }
+
+            const found = findInk(ink, mask)
+            if((found.x !== ink.atX || found.y !== ink.atY) && found.share >= PLATE_FOUND && found.share >= found.here + PLATE_GAIN){
+                const to = toScreen(source.sx + (found.x - ink.atX) / ink.width * source.sw, source.sy + (found.y - ink.atY) / ink.height * source.sh)
+                moved = true
+                next.push({ ...segment, rect: { ...segment.rect, x: segment.rect.x + to.x - origin.x, y: segment.rect.y + to.y - origin.y }, ink: { ...ink, atX: found.x, atY: found.y, lost: 0 } })
+                continue
+            }
+
+            const lost = !drop ? ink.lost : (found.share < PLATE_GONE ? ink.lost + 1 : 0)
+            if(lost >= PLATE_GONE_LOOKS){
+                gone = true
+                continue
+            }
+            next.push(lost === ink.lost ? segment : { ...segment, ink: { ...ink, lost } })
+        }
+        return { segments: next, moved, gone }
     }
 
     /** Are the text pixels of the window the same as at the last reading? */
@@ -1502,6 +1803,7 @@ export default class TranslatorEngine {
         // twice before it is believed
         const accepted: Array<{ raw: RawSegment; previous: ShownSegment | null }> = []
         const known = this._shown.concat(this._held)
+        let waits = false
         best.segments.forEach((raw, index) => {
             const previous = matches[index]
             if(previous === null){
@@ -1520,10 +1822,14 @@ export default class TranslatorEngine {
                 inPlace = known.some(old => overlapShare(screen, old.rect) > 0.5)
             }
 
-            if(previous !== null || this._confirm(raw, now, inPlace || config.mode === 'task')){
+            if(previous !== null || this._confirm(raw, now, inPlace || (config.mode === 'task' && config.firstRead !== true))){
                 accepted.push({ raw, previous })
+            } else {
+                waits = true
             }
         })
+        this._confirmReads = waits ? this._confirmReads + 1 : 0
+        this._confirmWanted = waits && this._confirmReads <= MAX_CONFIRM_READS
 
         if(accepted.length === 0){
             // Nothing believable yet: look again soon
@@ -1564,6 +1870,20 @@ export default class TranslatorEngine {
             return
         }
 
+        if(config.fullScreen === true){
+            segments = segments.map((segment, index) => {
+                const before = accepted[index].previous
+                // A plate that keeps its old place keeps the pixels that belong to that place
+                if(before !== null && segment.rect === before.rect && before.ink !== undefined){
+                    return { ...segment, ink: before.ink }
+                }
+                const raw = accepted[index].raw.rect
+                const toX = (x: number) => (x - job.source.sx) / job.source.sw * job.sig.width
+                const toY = (y: number) => (y - job.source.sy) / job.source.sh * job.sig.height
+                return { ...segment, ink: plateInk(job.fines, job.sig.width, job.sig.height, { x0: toX(raw.x), y0: toY(raw.y), x1: toX(raw.x + raw.w), y1: toY(raw.y + raw.h) }) }
+            })
+        }
+
         // New text where a line is still being read waits in the queue
         const held: ShownSegment[] = []
         const ready: ShownSegment[] = []
@@ -1573,7 +1893,7 @@ export default class TranslatorEngine {
             this._queue = this._queue.filter(other => !(overlapShare(segment.rect, other.rect) > 0.5 && extendsText(other.template, segment.template)))
 
             const old = accepted[index].previous === null
-                ? shown.find(other => overlapShare(segment.rect, other.rect) > 0.5 && stamp - other.shownAt < readingTime(other, this._queue.length) && !extendsText(other.template, segment.template))
+                ? shown.find(other => overlapShare(segment.rect, other.rect) > 0.5 && stamp - other.shownAt < this._readingTime(other) && !extendsText(other.template, segment.template))
                 : undefined
 
             // Lines are shown in the order they were read: a line also waits behind the ones that are already waiting
@@ -1609,12 +1929,16 @@ export default class TranslatorEngine {
         })
         shown.concat(this._held).forEach((old) => {
             // A line that was not found stays for a couple of reads, and always until it has been read
-            const unread = Date.now() - old.shownAt < readingTime(old, this._queue.length)
+            const unread = Date.now() - old.shownAt < this._readingTime(old)
             if(!used.has(old) && (old.missed < (config.fullScreen === true ? SCREEN_MAX_MISSED_READS : MAX_MISSED_READS) || unread) && !segments.some(segment => rectsOverlap(segment.rect, old.rect))){
                 segments.push({ ...old, missed: old.missed + 1 })
             }
         })
         segments = dropCovered(segments)
+        if(config.fullScreen === true){
+            // The reading took a while: the plates go where their text is by now
+            segments = this._followPlates(segments, false, job.source, job.box, config.fit).segments
+        }
         segments.sort((a, b) => a.rect.y - b.rect.y || a.rect.x - b.rect.x)
         this._held = []
 
@@ -1872,7 +2196,8 @@ export default class TranslatorEngine {
         if(segments.length === 0){
             return null
         }
-        return { segments, text: segments.map(segment => segment.text).join(' '), score, confidence: 100 }
+        const whole = joinPieces(segments)
+        return { segments: whole, text: whole.map(segment => segment.text).join(' '), score, confidence: 100 }
     }
 
     /** Reads the window with one text colour and turns the result into pieces of text with their position and colours. */

@@ -6,6 +6,8 @@ on:
   push:
     branches:
       - deck
+      # Translator fixes for the Deck that are not part of the pull request made from `deck`
+      - deck-popups
   workflow_dispatch:
 
 permissions:
