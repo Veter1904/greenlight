@@ -25,6 +25,10 @@ let measureContext: CanvasRenderingContext2D | null | undefined
 // The dialogue log shows this many of the last lines
 const LOG_SHOWN = 6
 
+// The page also plays the stream: the text reader of the new engine (elements) works at most this part of the time, and
+// rests after each reading, so that it does not take more from the picture than the engine before it
+const ELEMENTS_READ_DUTY = 0.35
+
 // How many rows a text takes when it is wrapped at `width` (a word is never cut)
 function wrapRows(text: string, size: number, width: number): number {
     let rows = 1
@@ -430,6 +434,7 @@ function TranslatorOverlay({
                 panels: settingsRef.current.translator_panels !== false,
             }),
             getManualRegions: () => getRegions(settingsRef.current),
+            readDuty: () => ELEMENTS_READ_DUTY,
             translate: translateWithLocal,
             onResults: (results) => {
                 setElementResults(results)
