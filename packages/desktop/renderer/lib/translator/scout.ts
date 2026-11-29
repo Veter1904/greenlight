@@ -84,6 +84,8 @@ interface Part {
     ink: number;
     on: number;
     polarity: Polarity;
+    // The height (cells) of one row of letters: lines that are already merged into a block are compared with the next line by it
+    row?: number;
 }
 
 interface RingStats {
@@ -427,6 +429,28 @@ function splitColumns(part: Part, ink: Uint16Array, columns: number): Part[] {
     return pieces.length > 1 ? pieces : [part]
 }
 
+/** The height of the tallest row of letters in a part (a part may hold several rows whose letters were joined: the rows with ink are counted). */
+function rowHeight(part: Part, ink: Uint16Array, columns: number): number {
+    const counts: number[] = []
+    for(let y = part.y0; y < part.y1; y++){
+        let n = 0
+        for(let x = part.x0; x < part.x1; x++){
+            if(ink[y * columns + x] >= MIN_CELL_INK){
+                n++
+            }
+        }
+        counts.push(n)
+    }
+    const cut = Math.max(0, Math.max(...counts) * SPLIT_VALLEY)
+    let tallest = 0
+    let run = 0
+    for(const n of counts){
+        run = n > cut ? run + 1 : 0
+        tallest = Math.max(tallest, run)
+    }
+    return tallest >= MIN_HEIGHT_CELLS ? tallest : part.y1 - part.y0
+}
+
 // Lines of text that stand one under another and line up are one block
 function mergeLines(parts: Part[], rows: number): Part[] {
     const list = parts.slice()
@@ -447,10 +471,17 @@ function mergeLines(parts: Part[], rows: number): Part[] {
                 const lower = upper === first ? second : first
                 const gap = lower.y0 - upper.y1
                 const smaller = Math.min(upper.y1 - upper.y0, lower.y1 - lower.y0)
-                const larger = Math.max(upper.y1 - upper.y0, lower.y1 - lower.y0)
+                // Letters of a similar size: two lines that are already one block are not "much taller" than the third line of their paragraph
+                const upperRow = upper.row ?? upper.y1 - upper.y0
+                const lowerRow = lower.row ?? lower.y1 - lower.y0
+
+                // How far apart lines may be goes by the size of their letters. With the same left edge the taller of two rows says it: a short last line
+                // without letters that hang down ("wish?") is lower than the lines above it, but it is set as far from them as they are from each other
+                const sameStart = Math.abs(upper.x0 - lower.x0) <= 3 && Math.max(upperRow, lowerRow) <= Math.min(upperRow, lowerRow) * 1.7
+                const reach = sameStart ? Math.max(smaller, upperRow, lowerRow) : smaller
 
                 // Similar size, close together, one under the other
-                if(gap > smaller * LINE_GAP || larger > smaller * 2.2 || (lower.y1 - upper.y0) * CELL > MAX_BLOCK_HEIGHT * rows * CELL){
+                if(gap > reach * LINE_GAP || Math.max(upperRow, lowerRow) > Math.min(upperRow, lowerRow) * 2.2 || (lower.y1 - upper.y0) * CELL > MAX_BLOCK_HEIGHT * rows * CELL){
                     continue
                 }
 
@@ -469,6 +500,7 @@ function mergeLines(parts: Part[], rows: number): Part[] {
                     ink: first.ink + second.ink,
                     on: first.on + second.on,
                     polarity: first.polarity,
+                    row: Math.max(upperRow, lowerRow),
                 }
                 list.splice(b, 1)
                 merged = true
@@ -526,7 +558,7 @@ export function analyseScreen(data: Uint8ClampedArray, width: number, height: nu
         }
         const inkOf = (x0: number, y0: number, x1: number, y1: number) => sums[y1 * stride + x1] - sums[y0 * stride + x1] - sums[y1 * stride + x0] + sums[y0 * stride + x0]
 
-        for(const part of mergeLines(lines, rows)){
+        for(const part of mergeLines(lines.map(line => ({ ...line, row: rowHeight(line, ink, columns) })), rows)){
             const w = part.x1 - part.x0
             const h = part.y1 - part.y0
             const fill = part.ink / (w * h * CELL * CELL)

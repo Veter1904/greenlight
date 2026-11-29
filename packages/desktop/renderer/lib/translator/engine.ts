@@ -236,6 +236,10 @@ const TASK_WORD_GAP = 2
 // A row of letters is at most this many times as tall as the (taller) words in it
 const WORD_HEIGHT_CAP = 1.3
 
+// A line is the next line of the same text when it starts this close below (in heights of the line above); a sentence that plainly goes on may be set wider apart
+const LINE_GAP = 0.7
+const WIDE_LINE_GAP = 1.4
+
 // A line that was not found by the reader this many times in a row is dropped from the screen
 const MAX_MISSED_READS = 2
 // The whole screen is read rarely, and a line of a menu that the reader misses once or twice is still there
@@ -2059,20 +2063,26 @@ export default class TranslatorEngine {
         const gap = next.line.bbox.y0 - last.line.bbox.y1
         const overlapsInX = next.line.bbox.x0 < last.line.bbox.x1 && next.line.bbox.x1 > last.line.bbox.x0
 
-        if(!(gap < lastHeight * 0.7 && overlapsInX)){
+        if(!(gap < lastHeight * WIDE_LINE_GAP && overlapsInX)){
             return false
-        }
-
-        // A sentence that ends at the end of a line may still be followed by more of the same paragraph: that is
-        // only believed when the lines are wrapped (below), not because the next one starts with a small letter
-        if(!/[.!?:…»"”]$/.test(last.text) && LOWER_START.test(next.text)){
-            return true
         }
 
         const sameSize = nextHeight > lastHeight * 0.75 && nextHeight < lastHeight * 1.33
         const sameLeft = Math.abs(next.line.bbox.x0 - last.line.bbox.x0) < lastHeight * 1.2
         // A short row ("Back to list") is an item of a menu, not the wrapped line of a paragraph
         const wrapped = last.text.split(/\s+/).length >= 3 && last.text.length >= 16
+        const goesOn = !/[.!?:…»"”]$/.test(last.text) && LOWER_START.test(next.text)
+
+        // Lines set far apart (the dialogue box of many games): only a long line with a sentence that plainly goes on at the same left edge is believed there
+        if(gap >= lastHeight * LINE_GAP){
+            return goesOn && sameLeft && wrapped
+        }
+
+        // A sentence that ends at the end of a line may still be followed by more of the same paragraph: that is
+        // only believed when the lines are wrapped (below), not because the next one starts with a small letter
+        if(goesOn){
+            return true
+        }
 
         // The right margin of the paragraph: the furthest right edge of the lines of the same size and left edge
         let right = last.line.bbox.x1
