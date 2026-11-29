@@ -6,6 +6,8 @@ on:
   push:
     branches:
       - deck
+      # The newer translator for the Deck, not part of the pull request made from `deck`
+      - deck-next
   workflow_dispatch:
 
 permissions:
