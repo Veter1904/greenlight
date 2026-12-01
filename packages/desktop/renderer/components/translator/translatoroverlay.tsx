@@ -5,7 +5,7 @@ import { useRouter } from 'next/router'
 import { useSettings } from '../../context/userContext'
 import Ipc from '../../lib/ipc'
 import { createTranslate } from '../../lib/translator/translate'
-import { Region, FitMode, DEFAULT_REGION, MAX_REGIONS, getRegions, regionsToSettings, constrainRegion, findFreeRegion, windowMode } from '../../lib/translator/geometry'
+import { Region, FitMode, DEFAULT_REGION, MAX_REGIONS, getRegions, regionsToSettings, constrainRegion, findFreeRegion, windowMode, clampRegion } from '../../lib/translator/geometry'
 import TranslatorEngine, { EngineStatus, TranslatorResult, TranslatedSegment, TextColor, dropCovered } from '../../lib/translator/engine'
 import { LogLine, addToLog as appendToLog } from '../../lib/translator/dialoglog'
 import { terminateOcr } from '../../lib/translator/ocr'
@@ -15,15 +15,24 @@ import usePadRegion from '../../lib/translator/usepadregion'
 import RegionEditor from './regioneditor'
 
 export const TRANSLATOR_EDIT_EVENT = 'greenlight-translator-edit'
+// Move and resize the dialogue log
+export const TRANSLATOR_LOG_EDIT_EVENT = 'greenlight-translator-log-edit'
+
+const DEFAULT_LOG_REGION: Region = { x: 0.01, y: 0.09, w: 0.36, h: 0.42 }
+
+function logRegion(region: Region | undefined): Region {
+    return clampRegion(region ?? DEFAULT_LOG_REGION)
+}
+
+function percentStyle(region: Region): React.CSSProperties {
+    return { left: (region.x * 100) + '%', top: (region.y * 100) + '%', width: (region.w * 100) + '%', height: (region.h * 100) + '%' }
+}
 
 interface TranslatorOverlayProps {
     xPlayer: any;
 }
 
 let measureContext: CanvasRenderingContext2D | null | undefined
-
-// The dialogue log shows this many of the last lines
-const LOG_SHOWN = 6
 
 // The page also plays the stream: the text reader of the new engine (elements) works at most this part of the time, and
 // rests after each reading, so that it does not take more from the picture than the engine before it
@@ -223,6 +232,11 @@ function TranslatorOverlay({
     const [screenResult, setScreenResult] = React.useState<TranslatorResult | null>(null)
     const [flash, setFlash] = React.useState(false)
     const [editing, setEditing] = React.useState(false)
+    // The dialogue log is being moved / resized
+    const [editingLog, setEditingLog] = React.useState(false)
+    const [logDraft, setLogDraft] = React.useState<Region>(logRegion(settings.translator_log_region))
+    const logDraftRef = React.useRef(logDraft)
+    logDraftRef.current = logDraft
     const [toast, setToast] = React.useState('')
     const [active, setActive] = React.useState(0)
     const [draft, setDraft] = React.useState<Region>(getRegions(settings)[0])
@@ -647,6 +661,40 @@ function TranslatorOverlay({
         },
     })
 
+    // The place and size of the dialogue log: started from the game bar, like the windows
+    React.useEffect(() => {
+        const start = () => {
+            const region = logRegion(settingsRef.current.translator_log_region)
+            logDraftRef.current = region
+            setLogDraft(region)
+            setEditingLog(true)
+            xPlayer?._inputDriver?.setSuspended?.(true)
+        }
+
+        window.addEventListener(TRANSLATOR_LOG_EDIT_EVENT, start)
+        return () => {
+            window.removeEventListener(TRANSLATOR_LOG_EDIT_EVENT, start)
+        }
+    }, [])
+
+    const finishLogEditing = React.useCallback(() => {
+        setSettings({ ...settingsRef.current, translator_log_region: logDraftRef.current })
+        setEditingLog(false)
+        xPlayer?._inputDriver?.setSuspended?.(false)
+    }, [])
+
+    const resetLogRegion = React.useCallback(() => {
+        logDraftRef.current = DEFAULT_LOG_REGION
+        setLogDraft(DEFAULT_LOG_REGION)
+    }, [])
+
+    // Sticks move / resize the log, Y puts it back where it was at first, A / B / Menu finishes
+    usePadRegion(editingLog, () => logDraftRef.current, setLogDraft, finishLogEditing, {
+        onButton: (button) => {
+            if(button === 'Y'){ resetLogRegion() }
+        },
+    })
+
     // Make sure the game gets its input back when the stream is closed while editing
     React.useEffect(() => {
         return () => {
@@ -654,7 +702,7 @@ function TranslatorOverlay({
         }
     }, [])
 
-    if(!enabled && !editing && toast === ''){
+    if(!enabled && !editing && !editingLog && toast === ''){
         return null
     }
 
@@ -667,7 +715,7 @@ function TranslatorOverlay({
     // Everything that is shown (the windows of the player and the ones the adaptive mode found). Two translations never
     // lie on top of each other (the newer one stays), and each knows its neighbours, so it does not grow over them.
     const items: Array<{ key: string; segment: TranslatedSegment; rect: Region; shownAt?: number; bounds?: Region }> = []
-    if(enabled && !editing){
+    if(enabled && !editing && !editingLog){
         results.slice(0, count).forEach((result, windowIndex) => {
             (result?.segments ?? []).forEach((segment, index) => items.push({ key: windowIndex + '-' + index, segment, rect: segment.rect, shownAt: segment.shownAt }))
         })
@@ -694,8 +742,15 @@ function TranslatorOverlay({
     const visible = dropCovered(items)
     const all = visible.map(item => item.segment)
 
+    // As many of the last lines as fit into the log (the newest at the bottom, older ones fade a little)
+    const logLines = () => log.length === 0
+        ? <p className="translator-log-empty">{t('translator.logEmpty')}</p>
+        : log.map((line, index) => (
+            <p key={line.id} style={{ opacity: Math.max(0.6, 1 - (log.length - 1 - index) * 0.05) }}>{line.translated}</p>
+        ))
+
     return (
-        <div id="translator_layer" className={editing ? 'editing' : ''} data-gp-ignore>
+        <div id="translator_layer" className={(editing || editingLog) ? 'editing' : ''} data-gp-ignore>
             { settings.translator_cover !== false ? visible.map(item => (
                 <div key={'cover-' + item.key} style={{
                     position: 'absolute',
@@ -713,13 +768,24 @@ function TranslatorOverlay({
                 <div key={item.key} className="translator-segment" style={segmentStyle(item.segment, viewport, autoFont, fixedSize, opacity, nextBelow(all, index), sideLimits(all, index), item.bounds)}>{item.segment.translated}</div>
             )) }
 
-            { (enabled && !editing && settings.translator_log === true) ? <div className="translator-log">
-                { log.length === 0
-                    ? <p className="translator-log-empty">{t('translator.logEmpty')}</p>
-                    : log.slice(-LOG_SHOWN).map((line, index, lines) => (
-                        <p key={line.id} style={{ opacity: 0.5 + 0.5 * (index + 1) / lines.length }}>{line.translated}</p>
-                    )) }
+            { (enabled && !editing && !editingLog && settings.translator_log === true) ? <div className="translator-log" style={percentStyle(logRegion(settings.translator_log_region))}>
+                { logLines() }
             </div> : '' }
+
+            { editingLog ? <React.Fragment>
+                <div className="translator-edit-hint translator-edit-hint-low">
+                    <p>{t('translator.logEditHint')}</p>
+                    <p className="translator-edit-hint-pad">{t('translator.logEditHintPad')}</p>
+                    <div className="translator-edit-buttons">
+                        <button className="btn" onClick={resetLogRegion}>{t('translator.logReset')}</button>
+                        <button className="btn btn-primary" onClick={finishLogEditing}>{t('translator.editDone')}</button>
+                    </div>
+                </div>
+
+                <RegionEditor region={logDraft} onChange={setLogDraft} className="region-frame-live">
+                    <div className="translator-log translator-log-preview">{ logLines() }</div>
+                </RegionEditor>
+            </React.Fragment> : '' }
 
             { ((autoOn || elementsOn) && !editing && settings.translator_auto_debug === true) ? autoFrames.map((frame, index) => (
                 <div key={'frame-' + index} className={'translator-auto-frame translator-auto-' + frame.state} style={{
@@ -736,7 +802,7 @@ function TranslatorOverlay({
                 { elementsOn ? t('translator.debugElements', { count: elementResults.length }) : menuConfirmed ? t('translator.debugMenu', { count: screenResult === null ? 0 : screenResult.segments.length }) : (menuAuto ? t('translator.debugMenuCheck') : t('translator.debugNormal')) }
             </div> : '' }
 
-            { (enabled && !editing && (flash || status !== 'ready')) ? regions.map((frame, index) => frame.enabled === false ? null : (
+            { (enabled && !editing && !editingLog && (flash || status !== 'ready')) ? regions.map((frame, index) => frame.enabled === false ? null : (
                 <div key={index} className="translator-hint-frame" style={{
                     left: (frame.x * 100) + '%',
                     top: (frame.y * 100) + '%',
