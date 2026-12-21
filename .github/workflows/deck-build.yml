@@ -1,12 +1,10 @@
 name: Steam Deck build
 
 # Builds the Flatpak bundle (same app id as the Flathub version, so it replaces it) and publishes it
-# together with the update script as a GitHub release. Run on every push to the `deck` branch.
+# together with the update script as a GitHub release. Run on every push to the `deck-next` branch.
 on:
   push:
     branches:
-      - deck
-      # The newer translator for the Deck, not part of the pull request made from `deck`
       - deck-next
   workflow_dispatch:
 
@@ -128,7 +126,7 @@ jobs:
             curl -fsSL --proto '=https' --tlsv1.2 https://github.com/${{ github.repository }}/releases/latest/download/update-greenlight.sh | bash
             ```
 
-            What is different and how it works: https://github.com/${{ github.repository }}/blob/deck/DECK.md
+            What is different and how it works: https://github.com/${{ github.repository }}/blob/deck-next/DECK.md
           files: |
             greenlight.flatpak
             greenlight.flatpak.sha256
