@@ -10,7 +10,7 @@ import { gamepadState, pushBackHandler } from '../../lib/gamepad/state'
 import { confirmDialog } from '../../lib/gamepad/dialog'
 import { useTranslation } from 'react-i18next'
 import { useSettings } from '../../context/userContext'
-import TranslatorOverlay, { TRANSLATOR_EDIT_EVENT } from '../translator/translatoroverlay'
+import TranslatorOverlay, { TRANSLATOR_EDIT_EVENT, TRANSLATOR_LOG_EDIT_EVENT } from '../translator/translatoroverlay'
 import { getRegions, regionsToSettings } from '../../lib/translator/geometry'
 import { isLocalInstalled, subscribeLocal } from '../../lib/translator/local'
 import { localEngine, localMode } from '../../lib/translator/translate'
@@ -483,6 +483,12 @@ function StreamComponent({
         setSettings({ ...settings, translator_log: settings.translator_log !== true })
     }
 
+    function editTranslatorLog() {
+        // The game must not receive input while the log is moved
+        setPadMenu(false)
+        window.dispatchEvent(new Event(TRANSLATOR_LOG_EDIT_EVENT))
+    }
+
     function toggleTranslatorWindow(index: number) {
         const list = getRegions(settings)
         if(list[index] === undefined){
@@ -613,6 +619,9 @@ function StreamComponent({
                             )) : '' }
                             { settings.translator_enabled ? <Button label={<span><i className="fa-solid fa-clock-rotate-left"></i> <span className="gb-label">{t("translator.btnLog")}</span></span>} title={t("translator.btnLogTitle")} className={settings.translator_log === true ? 'btn-primary' : ''} onClick={(e) => {
                                 e.target.blur(); toggleTranslatorLog()
+                            }}></Button> : '' }
+                            { (settings.translator_enabled && settings.translator_log === true) ? <Button label={<span><i className="fa-solid fa-up-right-and-down-left-from-center"></i> <span className="gb-label">{t("translator.btnLogSize")}</span></span>} title={t("translator.btnLogSizeTitle")} onClick={(e) => {
+                                e.target.blur(); editTranslatorLog()
                             }}></Button> : '' }
                             { settings.translator_enabled ? <Button label={<span><i className="fa-solid fa-crop-simple"></i> <span className="gb-label">{t("translator.btnArea")}</span></span>} title={t("translator.btnAreaTitle")} onClick={(e) => {
                                 e.target.blur(); editTranslatorArea()

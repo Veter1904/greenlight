@@ -6,6 +6,14 @@ An unofficial build of [Greenlight](https://github.com/unknownskl/greenlight) v2
 
 _Not affiliated with Microsoft, Xbox or the Greenlight author. All rights and trademarks belong to their respective owners._
 
+## Current version
+
+Build 75 and later (the newer translator). After installing or updating:
+
+- Turn the translator on in the stream menu. For the newer engine, which the author plays with, open *Settings → Translator → Advanced* and switch on **New engine: elements of the interface**. It is off by default.
+- The **Log** button (behind ">" next to the translator switch) keeps the last lines of a conversation. **Log size** next to it moves and resizes the panel: left stick moves, right stick resizes (LT slower, RT faster), Y puts it back, A finishes. Mouse and touch work too.
+- Every earlier build stays on the [Releases](https://github.com/Veter1904/greenlight/releases) page, if you want to go back.
+
 ## What is different
 
 - **Console-style interface.** A new look made for a handheld, with realistic Xbox Series X / Series S pictures and power-state glow.
@@ -63,7 +71,7 @@ You can also download `greenlight.flatpak` from the [Releases](https://github.co
 
 ## How it is built
 
-Every push to the `deck` branch runs the workflow in `.github/workflows/deck-build.yml`, builds the Flatpak and publishes a release `deck-N`. The workflow uses actions pinned to commit hashes.
+Releases are built from the `deck-next` branch: every push to it runs the workflow in `.github/workflows/deck-build.yml`, builds the Flatpak and publishes a release `deck-N`. (`deck` is the branch of the pull request to the original project; it is not built.) The workflow uses actions pinned to commit hashes.
 
 ## Known limits
 
@@ -78,6 +86,14 @@ Every push to the `deck` branch runs the workflow in `.github/workflows/deck-bui
 Неофіційна збірка [Greenlight](https://github.com/unknownskl/greenlight) v2 для гри на Xbox через віддалений доступ зі Steam Deck (працює на будь-якому Linux із Flatpak). Має той самий app id, що й версія з Flathub, тому просто замінює її, а налаштування й вхід зберігаються.
 
 _Не пов'язана з Microsoft, Xbox чи автором Greenlight. Усі права й торгові марки належать їхнім власникам._
+
+## Поточна версія
+
+Збірка 75 і новіші (свіжіший перекладач). Після встановлення чи оновлення:
+
+- Увімкни перекладач у меню стріму. Для новішого двигуна, з яким грає автор, відкрий *Налаштування → Перекладач → Додатково* й увімкни **«Новий двигун: елементи інтерфейсу»**. Типово він вимкнений.
+- Кнопка **«Журнал»** (за «>» біля вмикача перекладача) тримає на екрані останні репліки. **«Розмір журналу»** поруч переміщує панель і змінює її розмір: лівий стік рухає, правий змінює розмір (LT повільніше, RT швидше), Y повертає як було, A завершує. Мишею й дотиком теж можна.
+- Усі попередні збірки лишаються на сторінці [релізів](https://github.com/Veter1904/greenlight/releases), якщо захочеш повернутися.
 
 ## Чим відрізняється
 
@@ -136,7 +152,7 @@ curl -fsSL --proto '=https' --tlsv1.2 https://github.com/Veter1904/greenlight/re
 
 ## Як збирається
 
-Кожен пуш у гілку `deck` запускає воркфлоу `.github/workflows/deck-build.yml`, який збирає Flatpak і публікує реліз `deck-N`. Дії в воркфлоу закріплені на хешах комітів.
+Релізи збираються з гілки `deck-next`: кожен пуш у неї запускає воркфлоу `.github/workflows/deck-build.yml`, який збирає Flatpak і публікує реліз `deck-N`. (`deck` — гілка запиту до оригінального проєкту, з неї збірка не робиться.) Дії в воркфлоу закріплені на хешах комітів.
 
 ## Відомі обмеження
 

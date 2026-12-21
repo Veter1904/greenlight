@@ -69,6 +69,8 @@ const NEED_SUBTITLE = 1
 const NEED_NOTICE = 2
 const NEED_PLATE = 2
 const NEED_OTHER = 4
+// A text at the side of the screen may be a message that is there for a few seconds only: like one in a corner
+const NEED_SIDE = 2
 // Text in the middle of the screen is where the player looks (a description, a note, a tutorial): it is trusted sooner
 // and gets a window before the text of the edges (the interface that is always there). centralness(): 1 in the very
 // middle, 0 outside of the ellipse of this size (fractions of the screen).
@@ -144,6 +146,12 @@ const GROW_MS = 3000
 const STEADY_MS = 8000
 const BUSY_CHANGES = 3
 const BUSY_WINDOW_MS = 15000
+// A text whose centre is this close to the left or right edge is at the side of the screen: it may be a message that
+// pops up there (see _firstRead)
+const SIDE_EDGE = 0.4
+// A window whose text was believed at one reading has not proved itself for this long: a subtitle or a text in the middle
+// may still take it, as it may while such a text waits for its second reading
+const PROVE_MS = 3000
 
 interface Track {
     rect: Region;
@@ -209,6 +217,11 @@ function round3(value: number): number {
 function centralness(region: Region): number {
     const middle = center(region)
     return Math.max(0, 1 - Math.hypot((middle.x - 0.5) / CENTRE_RADIUS, (middle.y - 0.5) / CENTRE_RADIUS))
+}
+
+function atSide(region: Region): boolean {
+    const x = center(region).x
+    return x < SIDE_EDGE || x > 1 - SIDE_EDGE
 }
 
 function distance(a: Region, b: Region): number {
@@ -320,6 +333,9 @@ export default class AutoWindows {
                         region: slot.region ?? DEFAULT_REGION,
                         enabled: slot.region !== null,
                         mode: slot.mode,
+                        // Only subtitles take turns: a message elsewhere is replaced as soon as the game replaces it
+                        queue: slot.role === 'subtitle',
+                        firstRead: this._firstRead(slot, Date.now()),
                         color: slot.polarity,
                         source: settings.source,
                         target: settings.target,
@@ -731,6 +747,29 @@ export default class AutoWindows {
         return this._menuLooks >= MENU_LOOKS
     }
 
+    /**
+     * A text at the side of the screen that is neither in a corner nor a subtitle is handled as a steady one ('task':
+     * every different reading twice). While it is new or keeps changing it is more likely a message: believed at once.
+     * Not for a text that floats with the game world, and no longer when it has stayed the same for a while.
+     */
+    _firstRead(slot: Slot, now: number): boolean {
+        const place = slot.anchor ?? slot.region
+        if(slot.role !== 'other' || place === null || !atSide(place)){
+            return false
+        }
+
+        if(slot.movedAt > 0 && now - slot.movedAt < FOLLOW_KEEP_MS){
+            return false
+        }
+
+        const changedAt = Math.max(slot.shownSince, slot.changes.length > 0 ? slot.changes[slot.changes.length - 1] : 0)
+        return !slot.shown || now - changedAt < STEADY_MS
+    }
+
+    _unproved(slot: Slot, now: number): boolean {
+        return now - slot.since < PROVE_MS && this._firstRead(slot, now)
+    }
+
     _isGood(rect: Region): boolean {
         return this._good.some(item => inside(rect, item.rect) > 0.5)
     }
@@ -750,6 +789,9 @@ export default class AutoWindows {
         }
         if(track.role === 'other' && centralness(track.rect) > 0) {
             need = Math.min(need, CENTRE_NEED)
+        }
+        if(track.role === 'other' && atSide(track.rect)) {
+            need = Math.min(need, NEED_SIDE)
         }
         return need + (track.polarity === 'dark' ? 1 : 0)
     }
@@ -890,7 +932,7 @@ export default class AutoWindows {
             // A subtitle comes and goes and must find a window: it takes the window of a text that has not been read (a false
             // alarm that is still being tried), else the window of the text that has been on screen the longest without changing
             if(index < 0 && track.role === 'subtitle'){
-                index = this._unproductive()
+                index = this._unproductive(now)
                 if(index < 0){
                     index = this._edgeWindow(now, 2)
                 }
@@ -961,8 +1003,9 @@ export default class AutoWindows {
         return best
     }
 
-    // The window that has not translated anything yet and is not a subtitle one (longest waiting first), -1 when there is none
-    _unproductive(): number {
+    // The window that has not translated anything yet and is not a subtitle one (longest waiting first), else one that has
+    // not proved itself yet; -1 when there is none
+    _unproductive(now: number): number {
         let best = -1
         let bestSince = Infinity
 
@@ -973,7 +1016,7 @@ export default class AutoWindows {
             }
         })
 
-        return best
+        return best >= 0 ? best : this._slots.findIndex(slot => slot.region !== null && slot.role !== 'subtitle' && this._unproved(slot, now))
     }
 
     // The window at the edge of the screen that holds a text that has been read for a while (the interface that is always
@@ -983,7 +1026,7 @@ export default class AutoWindows {
         let bestCentralness = limit
 
         this._slots.forEach((slot, index) => {
-            if(slot.region === null || slot.role === 'subtitle' || (slot.shown && now - slot.shownSince < EVICT_AFTER_MS)){
+            if(slot.region === null || slot.role === 'subtitle' || (slot.shown && now - slot.shownSince < EVICT_AFTER_MS && !this._unproved(slot, now))){
                 return
             }
             const value = centralness(slot.region)

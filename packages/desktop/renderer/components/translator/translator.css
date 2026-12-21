@@ -167,13 +167,10 @@ div.translator-segment {
     animation: translator-pop 0.15s ease-out;
 }
 
-/* The dialogue log: the last lines of the conversation */
+/* The dialogue log: the last lines of the conversation (its place and size are chosen by the player) */
 div.translator-log {
     position: absolute;
-    top: 70px;
-    left: 14px;
-    max-width: min(44vw, 520px);
-    max-height: 42vh;
+    box-sizing: border-box;
     overflow: hidden;
     display: flex;
     flex-direction: column;
@@ -192,6 +189,23 @@ div.translator-log {
 
 div.translator-log p {
     margin: 0;
+    flex-shrink: 0;
+}
+
+/* The log inside the frame that moves / resizes it */
+div.translator-log.translator-log-preview {
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    border: none;
+    text-align: left;
+    pointer-events: none;
+}
+
+div.translator-edit-hint.translator-edit-hint-low {
+    top: auto;
+    bottom: 40px;
 }
 
 div.translator-log p.translator-log-empty {
