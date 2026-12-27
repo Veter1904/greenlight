@@ -9,6 +9,7 @@ import Header from '../components/header'
 import Footer from '../components/footer'
 import Auth from '../components/auth'
 import GamepadNav from '../components/gamepadnav'
+import { errorText } from '../lib/gamepad/dialog'
 import '../lib/i18n'
 
 import { UserProvider } from '../context/userContext'
@@ -90,9 +91,9 @@ export default function MyApp({ Component, pageProps }) {
             }
             console.error('Unhandled rejection (promise: ', event.promise, ', reason: ', event.reason, ').')
             if(event.reason && event.reason.status){
-                alert('HTTP Status: ' + event.reason.status + '\nPath:' + event.reason.url + '\n' + event.reason.body)
+                alert('HTTP Status: ' + event.reason.status + '\nPath:' + event.reason.url + '\n' + errorText(event.reason.body))
             } else {
-                alert(event.reason)
+                alert(errorText(event.reason))
             }
         }
         window.addEventListener('unhandledrejection', errorHandler)

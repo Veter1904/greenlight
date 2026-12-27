@@ -7,6 +7,7 @@ import { BlockRole, SLOPES, analyseScreen, classify } from './scout'
 import { inkMasksInSlices } from './ink'
 import { glossaryTranslation } from './uiwords'
 import { isMadeUp, loadRealWords } from './realwords'
+import { Anchor, findAnchor, makeAnchor } from './anchor'
 import type { AutoFrame } from './autowindows'
 
 /**
@@ -190,6 +191,20 @@ const MIN_CONFIDENCE = 55
 const GOOD_CONFIDENCE = 72
 // ... and covers at least this part of the place (the rest of a paragraph is tried in other ways)
 const GOOD_COVERAGE = 0.6
+// This many times as tall as wide, and at least this much of the picture: a column
+const COLUMN_SHAPE = 5
+const COLUMN_HEIGHT = 0.1
+// The camera turns when this share of the picture is different from the look before; it is believed to turn for this long after that
+const TURNING_SHARE = 0.2
+const TURNING_MS = 1000
+// From one line of a text to the next, in heights of a line
+const LINE_PITCH = 1.4
+// Letters that cannot be told from what is behind them (a white wall behind white letters) are believed to be there for this long
+const HIDDEN_MS = 1500
+// With fewer of the letters than this (share) at the place of a text, another text stands there
+const LETTERS_GONE = 0.5
+// A piece of text is the same on two looks when its edges have not moved more than this
+const GROWN_SAME = 0.012
 // Text that leans (the interface of some games does): this many slopes are looked for on every look, in turn, and always the ones of the leaning texts that are
 // on the screen (looking for all of them every time would take the processor from the picture of the game)
 const SLOPES_PER_LOOK = 2
@@ -274,7 +289,38 @@ interface Element {
     placedAt?: number;
     motion?: { vx: number; vy: number; at: number; sustained: boolean };
     clip?: Region;
+    // The letters that were read, to know them again whatever moves behind them; where the text was on the screen when they were last followed
+    anchor?: Anchor;
+    anchorAt?: Region;
+    // The letters are on the screen now ('there'), or cannot be told from what is behind them ('hidden', for a moment); when they were last seen
+    pinned?: 'there' | 'hidden';
+    pinnedAt?: number;
+    // Other letters stand where the text was (not the same ones in another colour: a line of a menu that is chosen)
+    changedLetters?: boolean;
+    // The letters of a text that is not read yet, as they were on the last look (made only while its pixels change)
+    lookAnchor?: Anchor;
+    // A piece of text that holds this one and more (the text may have grown): it is believed when it is there on two looks
+    grown?: Region;
     segments: Segment[];
+}
+
+/** Is a good part of the picture different from what it was (a few thousand points of it are compared)? */
+function pictureMoved(before: Uint8ClampedArray, now: Uint8ClampedArray): boolean {
+    // (a look in another size says nothing)
+    if(before.length !== now.length || now.length === 0){
+        return false
+    }
+    // (an odd number of points, so that they are not all in the same columns)
+    const step = Math.max(1, Math.floor(now.length / 4 / 4001)) * 4
+    let different = 0
+    let all = 0
+    for(let i = 0; i + 2 < now.length; i += step){
+        all++
+        if(Math.abs(before[i] - now[i]) + Math.abs(before[i + 1] - now[i + 1]) + Math.abs(before[i + 2] - now[i + 2]) > 30){
+            different++
+        }
+    }
+    return different > all * TURNING_SHARE
 }
 
 interface Cells {
@@ -752,6 +798,10 @@ export default class ElementsEngine {
     _scanning = false
     // How many looks were made (for the performance report)
     _scans = 0
+    // The picture of the last look
+    _pixels: Uint8ClampedArray | null = null
+    _movedAt = 0
+    _turning = false
     _detected: Array<{ x: number; y: number; w: number; h: number; polarity: Polarity; lines: number }> = []
     _detectedAt = 0
     // A text is being written or has changed (a new piece of text, letters that change, a text that grew): the detector looks again soon, so that
@@ -919,7 +969,7 @@ export default class ElementsEngine {
         return { slopes: Array.from(wanted), known }
     }
 
-    _analyse(pixels: Uint8ClampedArray, width: number, height: number): Promise<{ blocks: ReturnType<typeof analyseScreen>['blocks']; masks: Array<{ mask: Uint8Array; count: number }> }> {
+    _analyse(pixels: Uint8ClampedArray, width: number, height: number): Promise<{ blocks: ReturnType<typeof analyseScreen>['blocks']; masks: Array<{ mask: Uint8Array; count: number }>; pixels?: Uint8ClampedArray }> {
         const worker = this._worker
         const { slopes, known } = this._slopesNow()
         if(worker === null){
@@ -1188,12 +1238,14 @@ export default class ElementsEngine {
         if(!this._running){
             return
         }
-        const pixels = context.getImageData(0, 0, width, height).data
+        let pixels: Uint8ClampedArray<ArrayBufferLike> = context.getImageData(0, 0, width, height).data
 
         // The detector of the modern reader (when it is loaded) adds the places of text the scout did not find
         const detected = getReaderMode() !== 'tesseract' && ppocrReady() ? await this._detectBlocks(pixels, width, height) : []
         const analysed = await this._analyse(pixels, width, height)
         const masks = analysed.masks
+        // (the picture went to the worker and came back)
+        pixels = analysed.pixels ?? pixels
         const blocks = analysed.blocks.slice()
         for(const found of detected){
             const area = found.w * found.h
@@ -1223,6 +1275,34 @@ export default class ElementsEngine {
         }
         this._masks = masks
         this._scanSize = { width, height }
+        // Does the camera turn? On a still picture the text pixels say all there is to know: the letters are asked only while the picture behind them moves
+        if(this._pixels !== null && pictureMoved(this._pixels, pixels)){
+            this._movedAt = Date.now()
+        }
+        const turning = Date.now() - this._movedAt < TURNING_MS
+        this._turning = turning
+        this._pixels = pixels
+
+        // The texts whose letters are where they were (whatever has changed behind them)
+        const pinned: Element[] = []
+        for(const element of this._elements){
+            element.pinned = undefined
+            element.changedLetters = false
+            if(!turning || element.state !== 'text' || element.segments.length === 0 || element.anchor === undefined){
+                continue
+            }
+            const { state, score, recoloured } = findAnchor(element.anchor, pixels, width, height)
+            element.changedLetters = score < LETTERS_GONE && recoloured !== true
+            if(state === 'there'){
+                element.pinned = 'there'
+                element.pinnedAt = Date.now()
+            } else if(state === 'hidden' && Date.now() - (element.pinnedAt ?? 0) < HIDDEN_MS){
+                element.pinned = 'hidden'
+            }
+            if(element.pinned !== undefined){
+                pinned.push(element)
+            }
+        }
 
         // The translations take the colour of the letters of the original (and follow it when it changes: the chosen line of a menu)
         for(const element of this._elements){
@@ -1287,6 +1367,10 @@ export default class ElementsEngine {
                 if(color !== null && under !== undefined && segment.fgLuma0 >= 0 && (segment.fgLuma0 > luma(under)) !== (luma(color) > luma(under))){
                     continue
                 }
+                // (behind the letters the picture moves: the text pixels hold pieces of it, and the letters are known to be as they were)
+                if(element.pinned !== undefined){
+                    continue
+                }
                 if(color === null || (segment.ink !== undefined && Math.hypot(color[0] - segment.ink[0], color[1] - segment.ink[1], color[2] - segment.ink[2]) <= INK_CHANGED)){
                     continue
                 }
@@ -1313,8 +1397,17 @@ export default class ElementsEngine {
         this._lastPieces = pieces.map(piece => ({ x: piece.x, y: piece.y, w: piece.w, h: piece.h, polarity: piece.polarity, role: piece.role, score: piece.score }))
 
         const taken = new Set<Element>()
+        // Texts at whose place only something of the other brightness was found (a dark spot between light letters), but whose own letters are there
+        const held = new Set<Element>()
         for(const block of pieces){
+            // A tall narrow column (the lights of a wall, a railing) is no line of text, and there may be so many of them that the text waits for its turn
+            if(block.h * height > block.w * width * COLUMN_SHAPE && block.h > COLUMN_HEIGHT){
+                continue
+            }
             const rect = toScreen(block)
+            if(pinned.length > 0 && this._belongsToPinned(pinned, block)){
+                continue
+            }
 
             // The places the player has taken are not ours
             if(manual.some(region => region.enabled !== false && inside(rect, { x: region.x - 0.01, y: region.y - 0.01, w: region.w + 0.02, h: region.h + 0.02 }) > 0.02)){
@@ -1340,6 +1433,12 @@ export default class ElementsEngine {
                         bestDistance = gap
                     }
                 }
+            }
+
+            if(best !== null && best.state === 'text' && best.segments.length > 0 && best.polarity !== block.polarity && best.anchor !== undefined
+                && (held.has(best) || best.pinned === 'there' || findAnchor(best.anchor, pixels, width, height).state === 'there')){
+                held.add(best)
+                continue
             }
 
             // A text that scrolled: the place says it is another element (or none), the pixels of the letters say whose text it is
@@ -1384,6 +1483,22 @@ export default class ElementsEngine {
 
         // Elements that were not found this time
         for(const element of this._elements){
+            if(!taken.has(element) && element.pinned !== undefined){
+                // The scout has lost it in the picture behind it, but its letters are there
+                element.missed = 0
+                element.seen++
+                element.placedAt = now
+                element.dirty = false
+                element.changing = false
+                element.lastCells = undefined
+                this._followAnchor(element, toScreen, now)
+                continue
+            }
+            if(!taken.has(element) && held.has(element)){
+                element.missed = 0
+                element.placedAt = now
+                continue
+            }
             if(!taken.has(element)){
                 element.missed++
                 element.seen = 0
@@ -1411,6 +1526,69 @@ export default class ElementsEngine {
 
         this._emit()
         this._report()
+    }
+
+    /** Is this piece of text a part of a text that is there already (or that text with something of the picture behind it), and not a new one? */
+    _belongsToPinned(pinned: Element[], block: { x: number; y: number; w: number; h: number; polarity: Polarity; slope?: number }): boolean {
+        for(const element of pinned){
+            const anchor = element.anchor
+            if(anchor === undefined){
+                continue
+            }
+            const place: Region = { x: anchor.cx - anchor.w / 2, y: anchor.cy - anchor.h / 2, w: anchor.w, h: anchor.h }
+            const part = inside(block, place)
+            const whole = inside(place, block)
+            if(part > 0.6 && whole > 0.6 && block.polarity === element.polarity){
+                // the text itself
+                element.grown = undefined
+                return false
+            }
+            // (two texts do not stand on each other, and a leaning text does not grow into a level one)
+            if(part > 0.5 || (whole > 0.25 && whole <= 0.5) || (whole > 0.5 && Math.abs((element.slope ?? 0) - (block.slope ?? 0)) > SLOPE_SAME)){
+                return true
+            }
+            if(whole > 0.5){
+                if(block.polarity !== element.polarity){
+                    return block.h < place.h * 2.5
+                }
+                // It holds the text and more: the text has grown, or the picture behind it touches it (then it is another piece on every look)
+                const before = element.grown
+                element.grown = { x: block.x, y: block.y, w: block.w, h: block.h }
+                if(element.role === 'subtitle' || (before !== undefined && Math.abs(before.x - block.x) < GROWN_SAME && Math.abs(before.y - block.y) < GROWN_SAME
+                    && Math.abs(before.x + before.w - block.x - block.w) < GROWN_SAME && Math.abs(before.y + before.h - block.y - block.h) < GROWN_SAME)){
+                    return false
+                }
+                this._lookChanged = true
+                return true
+            }
+        }
+        return false
+    }
+
+    /** The translation goes where the letters are. */
+    _followAnchor(element: Element, toScreen: (box: Region) => Region, now: number) {
+        const anchor = element.anchor
+        if(anchor === undefined || element.pinned !== 'there'){
+            return
+        }
+        const place = toScreen({ x: anchor.cx - anchor.w / 2, y: anchor.cy - anchor.h / 2, w: anchor.w, h: anchor.h })
+        if(element.slope !== undefined && Math.abs(anchor.slope - element.slope) > 0.015){
+            element.slope = anchor.slope
+        }
+        const before = element.anchorAt
+        if(before === undefined){
+            element.anchorAt = place
+            return
+        }
+        const dx = place.x - before.x
+        const dy = place.y - before.y
+        if(Math.abs(dx) >= MOVE_TOLERANCE || Math.abs(dy) >= MOVE_TOLERANCE){
+            element.segments = element.segments.map(segment => ({ ...segment, rect: { ...segment.rect, x: segment.rect.x + dx, y: segment.rect.y + dy } }))
+            this._noteMotion(element, dx, dy, now)
+            element.rect = { ...element.rect, x: element.rect.x + dx, y: element.rect.y + dy }
+            element.scan = { ...element.scan, x: anchor.cx - element.scan.w / 2, y: anchor.cy - element.scan.h / 2 }
+            element.anchorAt = place
+        }
     }
 
     _insidePlate(rect: Region): boolean {
@@ -1484,7 +1662,7 @@ export default class ElementsEngine {
         let parked = -1
         const consider = (element: Element, index: number) => {
             const cut = cutOf(element)
-            if(taken.has(element) || (element === placeBest && !cut) || element.reading || element.state !== 'text' || element.segments.length === 0 || element.sigPatch === undefined
+            if(taken.has(element) || element.pinned === 'there' || (element === placeBest && !cut) || element.reading || element.state !== 'text' || element.segments.length === 0 || element.sigPatch === undefined
                 || element.polarity !== polarity || Math.abs((element.slope ?? 0) - slope) > SLOPE_SAME || Math.abs(rect.x - element.rect.x) > SCROLL_MAX_DX || Math.abs(rect.y - element.rect.y) > SCROLL_MAX_DY + element.rect.h){
                 return
             }
@@ -1547,6 +1725,10 @@ export default class ElementsEngine {
         const dy = rect.y - element.rect.y
         element.segments = element.segments.map(segment => ({ ...segment, rect: { ...segment.rect, x: segment.rect.x + dx, y: segment.rect.y + dy } }))
         this._noteMotion(element, dx, dy, Date.now())
+        if(element.anchor !== undefined){
+            element.anchor = { ...element.anchor, cx: element.anchor.cx + scan.x + scan.w / 2 - element.scan.x - element.scan.w / 2, cy: element.anchor.cy + scan.y + scan.h / 2 - element.scan.y - element.scan.h / 2 }
+            element.anchorAt = undefined
+        }
         element.rect = rect
         element.scan = scan
         element.state = 'text'
@@ -1698,6 +1880,7 @@ export default class ElementsEngine {
             element.segments = element.segments.map(segment => ({ ...segment, rect: { ...segment.rect, x: segment.rect.x + dx, y: segment.rect.y + dy } }))
             this._noteMotion(element, dx, dy, now)
             element.rect = rect
+            element.anchorAt = undefined
         } else if(!similarSize(rect, element.rect)){
             element.rect = rect
         }
@@ -1721,8 +1904,38 @@ export default class ElementsEngine {
         const current = cellsOf(view.mask, view.width, view.height, view.box)
 
         // Is the text still changing (typed letter by letter)?
-        const moved = element.lastCells !== undefined && coreDifference(element.lastCells, current.cells) > STILL_DIFF
+        // The text itself may have moved further than the letters were looked for: they are looked for where it is now
+        if(this._turning && element.pinned === undefined && element.state === 'text' && element.anchor !== undefined && element.segments.length > 0 && this._pixels !== null){
+            const there = { ...element.anchor, cx: scan.x + scan.w / 2, cy: scan.y + scan.h / 2 }
+            const found = findAnchor(there, this._pixels, this._scanSize.width, this._scanSize.height)
+            if(found.state === 'there'){
+                element.anchor = there
+                element.anchorAt = undefined
+                element.pinned = 'there'
+                element.pinnedAt = now
+            } else if(found.state === 'gone' && found.score < LETTERS_GONE && found.recoloured !== true && element.changedLetters === true){
+                // Other letters stand here: the translation does not belong to them, and is not kept until they are read
+                this._park(element)
+                element.segments = []
+                element.anchor = undefined
+                element.state = 'idle'
+                element.readAt = 0
+            }
+        }
+
+        let moved = element.pinned === undefined && element.lastCells !== undefined && coreDifference(element.lastCells, current.cells) > STILL_DIFF
         element.lastCells = current.cells
+        if(element.state !== 'text' && element.state !== 'dead'){
+            // A text that is not read yet: does the text change, or only the picture behind it?
+            const before = element.lookAnchor
+            element.lookAnchor = undefined
+            if(moved && this._turning && this._pixels !== null){
+                if(before !== undefined && scan.w < before.w + GROWN_MIN && scan.h < before.h + GROWN_MIN){
+                    moved = findAnchor({ ...before, cx: scan.x + scan.w / 2, cy: scan.y + scan.h / 2 }, this._pixels, this._scanSize.width, this._scanSize.height).state !== 'there'
+                }
+                element.lookAnchor = makeAnchor(view.mask, view.width, view.height, view.box, scan, element.slope ?? 0, element.polarity === 'light', this._pixels, this._scanSize.width, this._scanSize.height, () => true) ?? undefined
+            }
+        }
         if(moved){
             if(element.changing !== true){
                 element.changingSince = now
@@ -1756,6 +1969,11 @@ export default class ElementsEngine {
         }
 
         if(element.sig === null){
+            return
+        }
+
+        // Its letters are where they were: what has changed is the picture behind them
+        if(element.pinned !== undefined && element.state === 'text'){
             return
         }
 
@@ -1917,6 +2135,12 @@ export default class ElementsEngine {
         element.readAt = Date.now()
         element.readRect = element.rect
         const strong = element.strongChange === true
+        // The look the reading belongs to: its letters are remembered when they are read
+        const lookPixels = this._pixels
+        const lookSize = { ...this._scanSize }
+        const lookPlace = { ...element.scan }
+        const lookRect = element.rect
+        const textPlace = regionToSource(video.videoWidth, video.videoHeight, box.width, box.height, settings.fit, element.rect)
         element.strongChange = false
 
         const crop = document.createElement('canvas')
@@ -1997,9 +2221,22 @@ export default class ElementsEngine {
             return
         }
 
+        let anchor: Anchor | null = null
+        if(result !== null && result.segments.length > 0 && view !== null && lookPixels !== null && textPlace !== null){
+            const lines = result.segments
+            anchor = makeAnchor(view.mask, view.width, view.height, view.box, lookPlace, slope, element.polarity === 'light', lookPixels, lookSize.width, lookSize.height, (x, y) => {
+                const px = textPlace.sx + x * textPlace.sw
+                const py = textPlace.sy + y * textPlace.sh
+                return lines.some(line => px >= line.rect.x - 4 && px <= line.rect.x + line.rect.w + 4 && py >= line.rect.y - 4 && py <= line.rect.y + line.rect.h + 4)
+            }, textPlace.sh / Math.max(1, lines[0].lineHeight * LINE_PITCH))
+        }
+        // The letters that were read are there still, and the text has not grown: only the picture behind it has changed meanwhile
+        const steady = this._turning && anchor !== null && element.rect.w < lookRect.w + GROWN_MIN && element.rect.h < lookRect.h + GROWN_MIN
+            && this._pixels !== null && findAnchor(anchor, this._pixels, this._scanSize.width, this._scanSize.height).state === 'there'
+
         // The text changed while it was being read (it was typed on): what was read is a part of it, and it is not shown. The next
         // reading is called at once (the gap between two readings does not apply).
-        if(current !== null && element.lastCells !== undefined && Date.now() - (element.changingSince ?? Date.now()) < SETTLE_LIMIT_MS
+        if(!steady && current !== null && element.lastCells !== undefined && Date.now() - (element.changingSince ?? Date.now()) < SETTLE_LIMIT_MS
             && (element.lastCells.length !== current.cells.length || coreDifference(current.cells, element.lastCells) > STILL_DIFF * 1.5)){
             element.dirty = true
             element.dirtySince = Date.now()
@@ -2137,6 +2374,9 @@ export default class ElementsEngine {
         this._options.onStatus?.('ready')
         element.segments = segments.filter(segment => segment.translated !== '')
         element.state = element.segments.length > 0 ? 'text' : 'dead'
+        element.anchor = anchor ?? undefined
+        element.anchorAt = undefined
+        element.pinnedAt = Date.now()
         this._emit()
     }
 
