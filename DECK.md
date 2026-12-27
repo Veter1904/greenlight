@@ -55,7 +55,7 @@ Build 75 and later (the newer translator). After installing or updating:
   - No more error when leaving a stream ("Cannot read properties of null (reading 'postMessage')"): the text reader library drops an error that nobody can catch when it is used right after it was shut down, and the reading that was in progress never finished (which could also block the reader for the next stream). A reading now gives up when the reader is shut down. Checked by closing the translator at many moments while it was reading: no error, and a new start reads again.
 - **Keyboard and mouse as a gamepad** (Settings → Input), for docked play: W A S D = left stick, mouse = right stick, mouse buttons = triggers, and more.
 - **One port per console.** If you stream from outside your home network and have several consoles, each one can use its own remote port (Settings → Streaming).
-- **Fixes.** Changing a setting during a stream no longer closes the stream.
+- **Fixes.** Changing a setting during a stream no longer closes the stream. When Steam ends the app, it closes without a crash report (the D-Bus connection often goes away first, and Chromium aborts on that; see `packages/desktop/flatpak/calmquit.c`).
 
 ### Privacy note about the translator
 
