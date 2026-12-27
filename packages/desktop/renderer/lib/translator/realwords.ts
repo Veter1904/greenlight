@@ -44,6 +44,11 @@ function isReal(token: string, list: Set<string>): boolean {
     return list.has(word) || (word.length > 4 && (list.has(word.replace(/s$/, '')) || list.has(word.replace(/(ed|ing)$/, '')) || list.has(word.replace(/(ed|ing)$/, 'e'))))
 }
 
+/** Is this an English word? null: the list of words is not there. */
+export function isKnownWord(token: string): boolean | null {
+    return words === null ? null : isReal(token, words)
+}
+
 /** Is this reading no text at all, but a piece of the picture that looks like letters? */
 export function isMadeUp(text: string, confidence: number, source: string): boolean {
     if(words === null || source !== 'en' || confidence >= SHORT_SURE){

@@ -11,6 +11,7 @@ import { LogLine, addToLog as appendToLog } from '../../lib/translator/dialoglog
 import { terminateOcr } from '../../lib/translator/ocr'
 import AutoWindows, { AutoFrame, MAX_AUTO_WINDOWS, Zone } from '../../lib/translator/autowindows'
 import ElementsEngine, { ElementResult } from '../../lib/translator/elements'
+import { rememberedLook, placeSubtitle } from '../../lib/translator/subtitlelook'
 import usePadRegion from '../../lib/translator/usepadregion'
 import RegionEditor from './regioneditor'
 
@@ -229,6 +230,53 @@ export function segmentStyle(segment: TranslatedSegment, viewport: { width: numb
 }
 
 /**
+ * A line in a window for subtitles: the size and the colours are those of the window (see SubtitleLook), and a long translation takes one more row
+ * instead of smaller letters. `others` are the other texts of the same window, which it does not cover.
+ */
+export function subtitleStyle(segment: TranslatedSegment, frame: Region, others: TranslatedSegment[], viewport: { width: number; height: number }, autoFont: boolean, fixedSize: number, opacity: number): React.CSSProperties {
+    const originalWidth = segment.rect.w * viewport.width
+    const left = segment.rect.x * viewport.width
+    const centerX = left + originalWidth / 2
+    const top = segment.rect.y * viewport.height - 4
+    const height = segment.rect.h * viewport.height + 8
+
+    // As wide as the window (and the original), but not over the edge of the screen
+    const room = segment.centered
+        ? 2 * Math.min(centerX, viewport.width - centerX) - 16
+        : viewport.width - left - 8
+    const wide = segment.centered ? frame.w * viewport.width : (frame.x + frame.w) * viewport.width - left
+    const maxWidth = Math.max(140, Math.min(room, Math.max(originalWidth + 16, wide)))
+
+    const above = others.filter(other => other.rect.y < segment.rect.y).map(other => (other.rect.y + other.rect.h) * viewport.height + 6)
+    const below = others.filter(other => other.rect.y > segment.rect.y).map(other => other.rect.y * viewport.height - 6)
+    const place = placeSubtitle({
+        size: autoFont ? Math.min(56, Math.max(12, segment.lineHeight * viewport.height * 1.02)) : fixedSize,
+        top,
+        height,
+        above: Math.max(0, ...above),
+        below: Math.min(viewport.height, ...below),
+        bottom: (frame.y + frame.h) * viewport.height,
+        rowsAt: size => wrapRows(segment.translated, size, maxWidth - 20),
+    })
+
+    const [r, g, b] = segment.background
+    return {
+        top: place.top + 'px',
+        left: segment.centered ? centerX + 'px' : (left - 8) + 'px',
+        transform: segment.centered ? 'translateX(-50%)' : undefined,
+        width: 'max-content',
+        maxWidth: maxWidth + 'px',
+        minWidth: Math.min(originalWidth + 16, maxWidth) + 'px',
+        minHeight: place.height + 'px',
+        fontSize: place.size + 'px',
+        color: segment.foreground,
+        background: 'rgba(' + r + ', ' + g + ', ' + b + ', ' + opacity + ')',
+        textAlign: segment.centered ? 'center' : 'left',
+        justifyContent: segment.centered ? 'center' : 'flex-start',
+    }
+}
+
+/**
  * Shown on top of the stream: reads the text in the translation windows (up to MAX_REGIONS, they never overlap)
  * and shows the translation. The windows can be moved with the mouse / touch, or with the gamepad sticks while
  * "edit" mode is on.
@@ -350,6 +398,8 @@ function TranslatorOverlay({
         const timers: ReturnType<typeof setTimeout>[] = []
 
         for(let index = 0; index < count; index++){
+            // A window for subtitles has one look for all its lines
+            const look = rememberedLook(index)
             const engine = new TranslatorEngine({
                 getVideo: () => (xPlayer?._videoComponent?._videoRender ?? document.querySelector('#streamComponent video')) as HTMLVideoElement | null,
                 getBox: () => {
@@ -370,13 +420,15 @@ function TranslatorOverlay({
                 },
                 translate: translateWithLocal,
                 onResult: (result) => {
+                    const region = getRegions(settingsRef.current)[index]
+                    const subtitles = region !== undefined && windowMode(region, index) === 'dialog'
+                    const shown = subtitles ? look.apply(result, region, window.innerWidth / Math.max(1, window.innerHeight)) : result
                     setResults(previous => {
                         const next = previous.slice()
-                        next[index] = result
+                        next[index] = shown
                         return next
                     })
-                    const region = getRegions(settingsRef.current)[index]
-                    if(region !== undefined && windowMode(region, index) === 'dialog'){
+                    if(subtitles){
                         addToLog('w' + index, result)
                     }
                 },
@@ -754,10 +806,11 @@ function TranslatorOverlay({
 
     // Everything that is shown (the windows of the player and the ones the adaptive mode found). Two translations never
     // lie on top of each other (the newer one stays), and each knows its neighbours, so it does not grow over them.
-    const items: Array<{ key: string; segment: TranslatedSegment; rect: Region; shownAt?: number; bounds?: Region }> = []
+    const items: Array<{ key: string; segment: TranslatedSegment; rect: Region; shownAt?: number; bounds?: Region; subtitles?: number }> = []
     if(enabled && !editing && !editingLog){
         results.slice(0, count).forEach((result, windowIndex) => {
-            (result?.segments ?? []).forEach((segment, index) => items.push({ key: windowIndex + '-' + index, segment, rect: segment.rect, shownAt: segment.shownAt }))
+            const subtitles = windowMode(regions[windowIndex], windowIndex) === 'dialog' ? windowIndex : undefined
+            ;(result?.segments ?? []).forEach((segment, index) => items.push({ key: windowIndex + '-' + index, segment, rect: segment.rect, shownAt: segment.shownAt, subtitles }))
         })
         if(screenOn && screenResult !== null && (forcedScreen || menuConfirmed)){
             // The windows of the player work during the whole-screen reading too: their places are left to them
@@ -781,6 +834,14 @@ function TranslatorOverlay({
     }
     const visible = dropCovered(items)
     const all = visible.map(item => item.segment)
+    const styleOf = (item: typeof items[0], index: number): React.CSSProperties => {
+        if(item.subtitles === undefined){
+            return segmentStyle(item.segment, viewport, autoFont, fixedSize, opacity, nextBelow(all, index), sideLimits(all, index), item.bounds)
+        }
+        const others = visible.filter(other => other !== item && other.subtitles === item.subtitles).map(other => other.segment)
+        // The original is covered completely, so the whole plate is: a see-through plate around a covered middle would look like two plates
+        return subtitleStyle(item.segment, regions[item.subtitles], others, viewport, autoFont, fixedSize, settings.translator_cover !== false ? 1 : opacity)
+    }
 
     // As many of the last lines as fit into the log (the newest at the bottom, older ones fade a little)
     const logLines = () => log.length === 0
@@ -806,7 +867,7 @@ function TranslatorOverlay({
             )) : '' }
 
             { visible.map((item, index) => (
-                <div key={item.key} className="translator-segment" style={segmentStyle(item.segment, viewport, autoFont, fixedSize, opacity, nextBelow(all, index), sideLimits(all, index), item.bounds)}>{item.segment.translated}</div>
+                <div key={item.key} className="translator-segment" style={styleOf(item, index)}>{item.segment.translated}</div>
             )) }
 
             { (logOn && !editing && !editingLog) ? <div className={'translator-log' + (logAwake ? '' : ' translator-log-asleep')} style={percentStyle(logRegion(settings.translator_log_region))}>
