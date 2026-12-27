@@ -367,7 +367,7 @@
         "menuAutoLabel": "Translate menus automatically",
         "menuAutoHint": "When the screen has a lot of lines of text (a menu, settings, an inventory), the whole screen is read as one window instead of separate windows. Close the menu and the usual mode returns.",
         "btnLog": "Log",
-        "btnLogTitle": "Dialogue log: the last lines of the conversation, so you do not lose the thread",
+        "btnLogTitle": "Dialogue log: the last lines of the conversation, so you do not lose the thread. It fades away while nobody speaks; open the game bar to read it again",
         "logEmpty": "The last lines of the conversation will appear here",
         "btnLogSize": "Log size",
         "btnLogSizeTitle": "Move and resize the dialogue log",

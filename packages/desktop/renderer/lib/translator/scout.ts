@@ -27,6 +27,11 @@ export interface TextBlock {
     stats?: { fill: number; ratio: number; onShare: number };
     // Found by the detector of the modern reader (not by the scout): it is read in its natural colours, in one go
     detected?: boolean;
+    // A line that is not level (the interface of some games leans): how far it goes down for every pixel to the right. The box is then the
+    // box of the straightened line, around the middle of the line.
+    slope?: number;
+    // ... and which of the slopes it was found with (the measured one is a little different)
+    foundWith?: number;
 }
 
 // The picture is looked at in cells of CELL x CELL pixels: a cell is "on" when it holds some text-coloured ink
@@ -219,7 +224,14 @@ export function classify(block: { x: number; y: number; w: number; h: number }):
     return 'other'
 }
 
-function partsOfMask(mask: Uint8Array, width: number, height: number, polarity: Polarity): { parts: Part[]; ink: Uint16Array; columns: number; rows: number } {
+interface Parts {
+    parts: Part[];
+    ink: Uint16Array;
+    columns: number;
+    rows: number;
+}
+
+function partsOfMask(mask: Uint8Array, width: number, height: number, polarity: Polarity): Parts {
     const columns = Math.floor(width / CELL)
     const rows = Math.floor(height / CELL)
     if(columns < 8 || rows < 4){
@@ -235,7 +247,11 @@ function partsOfMask(mask: Uint8Array, width: number, height: number, polarity: 
             }
         }
     }
+    return partsOfCells(ink, columns, rows, polarity)
+}
 
+/** The connected pieces of a grid of cells (how many text pixels every cell holds). */
+function partsOfCells(ink: Uint16Array, columns: number, rows: number, polarity: Polarity): Parts {
     const on = new Uint8Array(columns * rows)
     for(let i = 0; i < on.length; i++){
         on[i] = ink[i] >= MIN_CELL_INK ? 1 : 0
@@ -511,6 +527,268 @@ function mergeLines(parts: Part[], rows: number): Part[] {
     return list
 }
 
+/** The sums of the cells: the ink of any rectangle of cells is then four lookups. */
+function rectangleInk(ink: Uint16Array, columns: number, rows: number): (x0: number, y0: number, x1: number, y1: number) => number {
+    const stride = columns + 1
+    const sums = new Uint32Array(stride * (rows + 1))
+    for(let y = 0; y < rows; y++){
+        let row = 0
+        for(let x = 0; x < columns; x++){
+            row += ink[y * columns + x]
+            sums[(y + 1) * stride + x + 1] = sums[y * stride + x + 1] + row
+        }
+    }
+    return (x0, y0, x1, y1) => sums[y1 * stride + x1] - sums[y0 * stride + x1] - sums[y1 * stride + x0] + sums[y0 * stride + x0]
+}
+
+// ------------------------------------------------------------------------------------------------- text that leans
+
+// The slopes that are looked at (4.5, 7.5 and 10 degrees up and down; what lies between them is found too). A text that leans less than
+// SLOPE_MIN is read well as it is.
+export const SLOPES = [0.13, -0.13, 0.08, -0.08, 0.18, -0.18]
+const SLOPE_MIN = 0.04
+const SLOPE_MAX = 0.21
+const SLOPE_STEP = 0.01
+const SLOPE_REFINE = 4
+// A leaning line is a long one: a short word says little about its slope, and is read well enough as it is
+const SLOPE_MIN_ASPECT = 3.5
+// The rows of the straightened line must be this much sharper than the rows of the same pixels taken level: otherwise it does not lean
+const SLOPE_GAIN = 1.3
+const SLOPE_RING_RATIO = 3.5
+// Words of one line (the letters of a big title are further apart than the gaps that are closed for every text)
+const SLOPE_WORD_GAP = 0.9
+// Letters have gaps between them: a bar or a rail does not
+const SLOPE_MIN_GAPS = 4
+const SLOPE_MAX_BLOCKS = 8
+// Lower than this (a share of the width of the picture: 14 pixels of 1920) it is a line of the picture, not letters
+const SLOPE_MIN_HEIGHT = 0.0075
+// A level piece with this much of its ink inside a leaning line is a scrap of that line
+const SLOPE_SCRAP = 0.55
+
+/** The height a set of pixels takes when it is looked at with a slope (small: the pixels lie in sharp rows, big: they are smeared). */
+function smear(xs: Int32Array, ys: Int32Array, slope: number, middle: number): number {
+    const shift = Math.ceil(SLOPE_MAX * 2 * (middle + 1)) + 8
+    let low = Infinity
+    let high = -Infinity
+    for(let i = 0; i < ys.length; i++){
+        low = Math.min(low, ys[i])
+        high = Math.max(high, ys[i])
+    }
+    const rows = new Uint32Array(high - low + 2 * shift + 2)
+    for(let i = 0; i < xs.length; i++){
+        rows[Math.round(ys[i] - slope * (xs[i] - middle)) - low + shift]++
+    }
+    let squares = 0
+    for(let i = 0; i < rows.length; i++){
+        squares += rows[i] * rows[i]
+    }
+    return squares === 0 ? 0 : xs.length * xs.length / squares
+}
+
+/** Where the text pixels of a mask are (there are few of them: going over the list is much faster than over the picture). */
+function pixelsOf(mask: Uint8Array, count: number): Int32Array {
+    const list = new Int32Array(count)
+    let n = 0
+    for(let i = 0; i < mask.length && n < count; i++){
+        if(mask[i] === 1){
+            list[n++] = i
+        }
+    }
+    return list
+}
+
+/** The lines of text of a mask that lean with (about) this slope. */
+function leaningBlocks(mask: Uint8Array, pixels: Int32Array, width: number, height: number, polarity: Polarity, slope: number): TextBlock[] {
+    const middle = width / 2
+    const rise = Math.ceil(Math.abs(slope) * middle / CELL) * CELL
+    const columns = Math.floor(width / CELL)
+    const rows = Math.floor((height + 2 * rise) / CELL)
+    if(columns < 8 || rows < 4){
+        return []
+    }
+
+    // The cells lean with the text: every column of the picture is moved up or down
+    const ink = new Uint16Array(columns * rows)
+    const down = new Int32Array(columns * CELL)
+    for(let x = 0; x < down.length; x++){
+        down[x] = rise - Math.round(slope * (x - middle))
+    }
+    for(let i = 0; i < pixels.length; i++){
+        const x = pixels[i] % width
+        if(x < down.length){
+            const row = Math.floor(((pixels[i] - x) / width + down[x]) / CELL)
+            if(row >= 0 && row < rows){
+                ink[row * columns + Math.floor(x / CELL)]++
+            }
+        }
+    }
+
+    const found = partsOfCells(ink, columns, rows, polarity)
+    const lines = found.parts.filter((part) => {
+        const h = part.y1 - part.y0
+        return h >= MIN_HEIGHT_CELLS && part.x1 - part.x0 >= 2 && h * CELL <= SPLIT_HEIGHT * height
+    }).sort((a, b) => a.x0 - b.x0)
+
+    // The words of a line
+    const words: Part[] = []
+    for(const part of lines){
+        const h = part.y1 - part.y0
+        const before = words.find((line) => {
+            const high = Math.max(h, line.y1 - line.y0)
+            const low = Math.min(h, line.y1 - line.y0)
+            const gap = part.x0 - line.x1
+            return low >= high * 0.6 && gap >= -1 && gap <= Math.max(GAP_CELLS + 1, high * SLOPE_WORD_GAP) && Math.min(line.y1, part.y1) - Math.max(line.y0, part.y0) >= low * 0.7
+        })
+        if(before === undefined){
+            words.push({ ...part })
+        } else {
+            before.x1 = Math.max(before.x1, part.x1)
+            before.y0 = Math.min(before.y0, part.y0)
+            before.y1 = Math.max(before.y1, part.y1)
+            before.ink += part.ink
+            before.on += part.on
+        }
+    }
+
+    const inkOf = rectangleInk(ink, columns, rows)
+    const blocks: TextBlock[] = []
+    for(const part of words){
+        const w = part.x1 - part.x0
+        const h = part.y1 - part.y0
+        const fill = part.ink / (w * h * CELL * CELL)
+        const onShare = part.on / (w * h)
+        if(w < MIN_WIDTH_CELLS || w < h * SLOPE_MIN_ASPECT || w * CELL > MAX_BLOCK_WIDTH * width || fill < MIN_FILL || fill > MAX_FILL || onShare < MIN_ON_SHARE_ROW){
+            continue
+        }
+
+        const pad = Math.min(6, Math.max(2, h))
+        const ex0 = Math.max(0, part.x0 - pad), ey0 = Math.max(0, part.y0 - pad)
+        const ex1 = Math.min(columns, part.x1 + pad), ey1 = Math.min(rows, part.y1 + pad)
+        const insideInk = inkOf(part.x0, part.y0, part.x1, part.y1)
+        const ringInk = inkOf(ex0, ey0, ex1, ey1) - insideInk
+        const ringArea = (ex1 - ex0) * (ey1 - ey0) - w * h
+        const ratio = ringArea > 0 && ringInk > 0 ? (insideInk / (w * h)) / (ringInk / ringArea) : 20
+        if(ratio < SLOPE_RING_RATIO){
+            continue
+        }
+
+        // The pixels of the line, and the slope that puts them into the sharpest rows
+        const x0 = part.x0 * CELL
+        const x1 = part.x1 * CELL
+        const listX: number[] = []
+        const listY: number[] = []
+        for(let x = x0; x < x1; x++){
+            const from = Math.max(0, part.y0 * CELL - down[x])
+            const to = Math.min(height, part.y1 * CELL - down[x])
+            for(let y = from; y < to; y++){
+                if(mask[y * width + x] === 1){
+                    listX.push(x - x0)
+                    listY.push(y)
+                }
+            }
+        }
+        const xs = Int32Array.from(listX)
+        const ys = Int32Array.from(listY)
+        const center = (x1 - x0) / 2
+        let best = slope
+        let sharpest = Infinity
+        for(let step = -SLOPE_REFINE; step <= SLOPE_REFINE; step++){
+            const tried = slope + step * SLOPE_STEP
+            const value = Math.abs(tried) > SLOPE_MAX ? Infinity : smear(xs, ys, tried, center)
+            if(value < sharpest){
+                best = tried
+                sharpest = value
+            }
+        }
+        if(Math.abs(best) < SLOPE_MIN || smear(xs, ys, 0, center) < sharpest * SLOPE_GAIN){
+            continue
+        }
+
+        // The box of the straightened line (a few stray pixels at its edges do not count), and the gaps between its letters
+        const straight: number[] = []
+        const used = new Uint16Array(x1 - x0)
+        for(let i = 0; i < xs.length; i++){
+            straight.push(ys[i] - best * (xs[i] - center))
+            used[xs[i]]++
+        }
+        straight.sort((a, b) => a - b)
+        const top = straight[Math.floor(straight.length * 0.004)]
+        const bottom = straight[Math.min(straight.length - 1, Math.ceil(straight.length * 0.996))] + 1
+        let gaps = 0
+        for(let x = 1; x < used.length; x++){
+            if(used[x] <= 1 && used[x - 1] > 1){
+                gaps++
+            }
+        }
+        if(gaps < SLOPE_MIN_GAPS || bottom - top < SLOPE_MIN_HEIGHT * width || x1 - x0 < (bottom - top) * SLOPE_MIN_ASPECT){
+            continue
+        }
+
+        const block = { x: x0 / width, y: top / height, w: (x1 - x0) / width, h: (bottom - top) / height }
+        blocks.push({ ...block, slope: best, foundWith: slope, polarity, role: classify(block), plate: false, score: Math.min(ratio, 12) * Math.sqrt(part.ink), stats: { fill, ratio, onShare } })
+    }
+    return blocks
+}
+
+/** How much of the ink of a box lies inside a leaning line (0..1). */
+function inkInside(mask: Uint8Array, width: number, height: number, box: TextBlock, line: TextBlock): number {
+    const x0 = Math.max(0, Math.floor(box.x * width))
+    const x1 = Math.min(width, Math.ceil((box.x + box.w) * width))
+    const y0 = Math.max(0, Math.floor(box.y * height))
+    const y1 = Math.min(height, Math.ceil((box.y + box.h) * height))
+    const center = (line.x + line.w / 2) * width
+    const margin = line.h * height * 0.15
+    let all = 0
+    let within = 0
+    for(let x = x0; x < x1; x++){
+        const lean = (line.slope ?? 0) * (x - center)
+        const top = line.y * height + lean - margin
+        const bottom = (line.y + line.h) * height + lean + margin
+        const across = x >= line.x * width - margin && x < (line.x + line.w) * width + margin
+        for(let y = y0; y < y1; y++){
+            if(mask[y * width + x] === 1){
+                all++
+                if(across && y >= top && y < bottom){
+                    within++
+                }
+            }
+        }
+    }
+    return all === 0 ? 0 : within / all
+}
+
+/** The lines that lean (the best one for every place), and the level pieces without the scraps of these lines. */
+function withLeaning(level: TextBlock[], masks: Array<{ mask: Uint8Array; count: number }>, width: number, height: number, polarities: Polarity[], slopes: number[], known: number, floor: number): TextBlock[] {
+    const all: TextBlock[] = []
+    masks.forEach((fine, index) => {
+        if(fine.count === 0 || fine.count / (width * height) > MAX_INK_SHARE){
+            return
+        }
+        const pixels = pixelsOf(fine.mask, fine.count)
+        for(const slope of slopes){
+            all.push(...leaningBlocks(fine.mask, pixels, width, height, polarities[index], slope))
+        }
+    })
+
+    const leaning: TextBlock[] = []
+    // The slopes of the texts that are followed already come first: a line that is found with another slope as well stays as it was (its box would be
+    // a little different from look to look, and the text would be read again and again)
+    const isNew = (block: TextBlock) => slopes.indexOf(block.foundWith ?? 0) < known ? 0 : 1
+    for(const block of all.filter(item => item.score >= floor).sort((a, b) => isNew(a) - isNew(b) || b.score - a.score)){
+        const same = leaning.some(other => inkInside(masks[polarities.indexOf(block.polarity)].mask, width, height, block, other) > 0.4 || overlapShare(block, other) > 0.4)
+        if(!same && leaning.length < SLOPE_MAX_BLOCKS){
+            leaning.push(block)
+        }
+    }
+    if(leaning.length === 0){
+        return level
+    }
+    return leaning.concat(level.filter((block) => {
+        const mask = masks[polarities.indexOf(block.polarity)].mask
+        return leaning.reduce((sum, line) => sum + inkInside(mask, width, height, block, line), 0) < SLOPE_SCRAP
+    }))
+}
+
 /**
  * Finds the places in a picture that look like text. `data` is the picture (RGBA), `polarities` says which kinds
  * of text to look for (light on dark, dark on light).
@@ -519,8 +797,11 @@ export function findTextBlocks(data: Uint8ClampedArray, width: number, height: n
     return analyseScreen(data, width, height, polarities, limit).blocks
 }
 
-/** The same, and the text pixels (one mask per polarity) that the blocks were found in: they tell later whether a block has changed. */
-export function analyseScreen(data: Uint8ClampedArray, width: number, height: number, polarities: Polarity[], limit = MAX_BLOCKS): { blocks: TextBlock[]; masks: Array<{ mask: Uint8Array; count: number }> } {
+/**
+ * The same, and the text pixels (one mask per polarity) that the blocks were found in: they tell later whether a block has changed.
+ * `slopes`: the lines that lean this much are looked for too (see SLOPES); the first `known` of them are the slopes of texts that are followed already.
+ */
+export function analyseScreen(data: Uint8ClampedArray, width: number, height: number, polarities: Polarity[], limit = MAX_BLOCKS, slopes: number[] = [], known = 0): { blocks: TextBlock[]; masks: Array<{ mask: Uint8Array; count: number }> } {
     const masks = inkMasks(data, width, height, polarities)
     const rows = Math.floor(height / CELL)
     const blocks: TextBlock[] = []
@@ -545,18 +826,8 @@ export function analyseScreen(data: Uint8ClampedArray, width: number, height: nu
             return h >= MIN_HEIGHT_CELLS && w >= MIN_WIDTH_CELLS && w >= h && h * CELL <= MAX_BLOCK_HEIGHT * height
         })
 
-        // Summed ink of the cells: the ink of any rectangle is four lookups
         const { ink, columns } = found
-        const stride = columns + 1
-        const sums = new Uint32Array(stride * (rows + 1))
-        for(let y = 0; y < rows; y++){
-            let row = 0
-            for(let x = 0; x < columns; x++){
-                row += ink[y * columns + x]
-                sums[(y + 1) * stride + x + 1] = sums[y * stride + x + 1] + row
-            }
-        }
-        const inkOf = (x0: number, y0: number, x1: number, y1: number) => sums[y1 * stride + x1] - sums[y0 * stride + x1] - sums[y1 * stride + x0] + sums[y0 * stride + x0]
+        const inkOf = rectangleInk(ink, columns, rows)
 
         for(const part of mergeLines(lines.map(line => ({ ...line, row: rowHeight(line, ink, columns) })), rows)){
             const w = part.x1 - part.x0
@@ -618,5 +889,7 @@ export function analyseScreen(data: Uint8ClampedArray, width: number, height: nu
 
     // The ones that look most like text first; the faintest are noise (more of it shows up in a sharper picture)
     const floor = MIN_SCORE_PER_PIXEL * width
-    return { blocks: kept.filter(block => block.score >= floor).sort((a, b) => b.score - a.score).slice(0, limit), masks }
+    const good = kept.filter(block => block.score >= floor)
+    const blocksFound = slopes.length === 0 ? good : withLeaning(good, masks, width, height, polarities, slopes, known, floor)
+    return { blocks: blocksFound.sort((a, b) => b.score - a.score).slice(0, limit), masks }
 }

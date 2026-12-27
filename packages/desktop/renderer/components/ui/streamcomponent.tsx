@@ -659,7 +659,7 @@ function StreamComponent({
                     <i className="fa-solid fa-computer-mouse"></i> { mouseState === 'locked' ? t("streamWindow.kbmHintLocked") : t("streamWindow.kbmHintClick") }
                 </div> : '' }
 
-                <TranslatorOverlay xPlayer={xPlayer} />
+                <TranslatorOverlay xPlayer={xPlayer} menuOpen={padMenuOpen} />
 
                 <div id="component_streamcomponent_debug" className='hidden'>
                     <p>{t("streamWindow.debugTitle")}:</p>
