@@ -80,6 +80,35 @@ export function confirmDialog(message: string, yesLabel: string, noLabel: string
     ], false)
 }
 
+// A message longer than this does not fit on the screen of the Deck
+const MAX_ERROR_LENGTH = 600
+
+/** What a message window says about anything that was thrown: errors arrive as plain objects, too (String() makes "[object Object]" of them). */
+export function errorText(value: unknown): string {
+    if(value === null || value === undefined){
+        return ''
+    }
+    if(typeof value !== 'object'){
+        return String(value)
+    }
+
+    const error = value as { name?: unknown; message?: unknown }
+    let text = ''
+    if(typeof error.message === 'string' && error.message !== ''){
+        text = (typeof error.name === 'string' && error.name !== '' && error.name !== 'Error') ? error.name + ': ' + error.message : error.message
+    } else {
+        try {
+            text = JSON.stringify(value) ?? ''
+        } catch(jsonError) {
+            text = ''
+        }
+        if(text === '' || text === '{}'){
+            text = (typeof error.name === 'string' && error.name !== '') ? error.name : 'Unknown error'
+        }
+    }
+    return text.length > MAX_ERROR_LENGTH ? text.slice(0, MAX_ERROR_LENGTH) + '...' : text
+}
+
 export function alertDialog(message: string, okLabel = 'OK'): Promise<void> {
     return showDialog(message, [{ label: okLabel, value: undefined, default: true }], undefined)
 }
