@@ -3,9 +3,10 @@ import { getReaderMode } from './ocr'
 import { ppocrDetectBoxes, ppocrReady, ppocrRemote, ppocrRemoteCount, wordPlausibility } from './ppocr'
 import { Region, FitMode, regionToSource, videoRectToScreen } from './geometry'
 import { getOcrWorker } from './ocr'
-import { BlockRole, analyseScreen, classify } from './scout'
+import { BlockRole, SLOPES, analyseScreen, classify } from './scout'
 import { inkMasksInSlices } from './ink'
 import { glossaryTranslation } from './uiwords'
+import { isMadeUp, loadRealWords } from './realwords'
 import type { AutoFrame } from './autowindows'
 
 /**
@@ -189,6 +190,11 @@ const MIN_CONFIDENCE = 55
 const GOOD_CONFIDENCE = 72
 // ... and covers at least this part of the place (the rest of a paragraph is tried in other ways)
 const GOOD_COVERAGE = 0.6
+// Text that leans (the interface of some games does): this many slopes are looked for on every look, in turn, and always the ones of the leaning texts that are
+// on the screen (looking for all of them every time would take the processor from the picture of the game)
+const SLOPES_PER_LOOK = 2
+// A leaning text whose slope is measured this much different is still the same text (the slope is an estimate)
+const SLOPE_SAME = 0.04
 // The picture in grey is tried (it takes time) only for places that look like text to the scout
 const RAW_MIN_SCORE = 50
 
@@ -230,6 +236,11 @@ interface Element {
     panel?: Region;
     // How much the place looked like text to the scout
     score: number;
+    // It leans: how far it goes down for every pixel to the right (in the picture that is looked at; 0 or nothing: it is level). `rect` and `scan` are
+    // then the box of the straightened text, around its middle
+    slope?: number;
+    // The slope of the look that finds it (see SLOPES)
+    lookSlope?: number;
     // On how many looks in a row it was found / not found
     seen: number;
     missed: number;
@@ -454,6 +465,66 @@ interface Patch {
     bottom: number;
     left: number;
     right: number;
+}
+
+/** A place of the text pixels as the element sees it: the picture itself for a level text, a straightened piece of it for a text that leans. */
+interface View {
+    mask: Uint8Array;
+    width: number;
+    height: number;
+    box: Region;
+}
+
+// The straightened piece is this many pixels bigger on every side (the letters are looked for a few pixels off, too)
+const VIEW_MARGIN = 6
+
+/** The first row of every column of a leaning place: the piece of the picture that is `h` rows high from there on is the straightened text. */
+function leaningColumns(width: number, height: number, box: Region, slope: number): { x0: number; y0: number; w: number; h: number; shift: Int32Array } {
+    const x0 = Math.floor(box.x * width) - VIEW_MARGIN
+    const y0 = Math.floor(box.y * height) - VIEW_MARGIN
+    const w = Math.ceil((box.x + box.w) * width) + VIEW_MARGIN - x0
+    const h = Math.ceil((box.y + box.h) * height) + VIEW_MARGIN - y0
+    const middle = (box.x + box.w / 2) * width
+    const shift = new Int32Array(w)
+    for(let x = 0; x < w; x++){
+        shift[x] = Math.round(slope * (x0 + x - middle))
+    }
+    return { x0, y0, w, h, shift }
+}
+
+function viewOf(mask: Uint8Array, width: number, height: number, box: Region, slope = 0): View {
+    if(slope === 0){
+        return { mask, width, height, box }
+    }
+    const { x0, y0, w, h, shift } = leaningColumns(width, height, box, slope)
+    const straight = new Uint8Array(w * h)
+    for(let y = 0; y < h; y++){
+        for(let x = 0; x < w; x++){
+            const fromX = x0 + x
+            const fromY = y0 + y + shift[x]
+            if(fromX >= 0 && fromX < width && fromY >= 0 && fromY < height){
+                straight[y * w + x] = mask[fromY * width + fromX]
+            }
+        }
+    }
+    return { mask: straight, width: w, height: h, box: { x: (box.x * width - x0) / w, y: (box.y * height - y0) / h, w: box.w * width / w, h: box.h * height / h } }
+}
+
+/** The colours of a leaning place, straightened in the same way. */
+function straightPixels(pixels: Uint8ClampedArray, width: number, height: number, box: Region, slope: number): Uint8ClampedArray {
+    const { x0, y0, w, h, shift } = leaningColumns(width, height, box, slope)
+    const straight = new Uint8ClampedArray(w * h * 4)
+    for(let y = 0; y < h; y++){
+        for(let x = 0; x < w; x++){
+            const from = (Math.max(0, Math.min(height - 1, y0 + y + shift[x])) * width + Math.max(0, Math.min(width - 1, x0 + x))) * 4
+            const to = (y * w + x) * 4
+            straight[to] = pixels[from]
+            straight[to + 1] = pixels[from + 1]
+            straight[to + 2] = pixels[from + 2]
+            straight[to + 3] = 255
+        }
+    }
+    return straight
 }
 
 /** The rows and columns the letters take at a place now (rows with a few ink pixels only count: a speck is not a letter). */
@@ -701,6 +772,8 @@ export default class ElementsEngine {
     _masks: Array<{ mask: Uint8Array; count: number }> = []
     _scanSize = { width: 0, height: 0 }
     _polarities: Polarity[] = ['light', 'dark']
+    // Which slope is looked for next (they take turns)
+    _nextSlope = 0
     // The tools of the text reader and the translations that were made
     _toolbox: TranslatorEngine
     _cache: Map<string, string> = new Map()
@@ -830,10 +903,27 @@ export default class ElementsEngine {
         return this._detected
     }
 
+    /** The slopes of leaning text that this look is for: the ones of the texts that are there, and the next ones in turn. */
+    _slopesNow(): { slopes: number[]; known: number } {
+        const wanted = new Set<number>()
+        for(const element of this._elements){
+            if(element.slope !== undefined && element.lookSlope !== undefined){
+                wanted.add(element.lookSlope)
+            }
+        }
+        const known = wanted.size
+        for(let i = 0; i < SLOPES_PER_LOOK; i++){
+            wanted.add(SLOPES[this._nextSlope])
+            this._nextSlope = (this._nextSlope + 1) % SLOPES.length
+        }
+        return { slopes: Array.from(wanted), known }
+    }
+
     _analyse(pixels: Uint8ClampedArray, width: number, height: number): Promise<{ blocks: ReturnType<typeof analyseScreen>['blocks']; masks: Array<{ mask: Uint8Array; count: number }> }> {
         const worker = this._worker
+        const { slopes, known } = this._slopesNow()
         if(worker === null){
-            return Promise.resolve(analyseScreen(pixels, width, height, this._polarities, MAX_BLOCKS))
+            return Promise.resolve(analyseScreen(pixels, width, height, this._polarities, MAX_BLOCKS, slopes, known))
         }
 
         return new Promise((resolve) => {
@@ -850,12 +940,12 @@ export default class ElementsEngine {
             })
 
             try {
-                worker.postMessage({ id, buffer: pixels.buffer, width, height, polarities: this._polarities, limit: MAX_BLOCKS }, [pixels.buffer])
+                worker.postMessage({ id, buffer: pixels.buffer, width, height, polarities: this._polarities, limit: MAX_BLOCKS, slopes, known }, [pixels.buffer])
             } catch(error) {
                 clearTimeout(timer)
                 this._pendingLooks.delete(id)
                 this._dropWorker()
-                resolve(analyseScreen(pixels, width, height, this._polarities, MAX_BLOCKS))
+                resolve(analyseScreen(pixels, width, height, this._polarities, MAX_BLOCKS, slopes, known))
             }
         })
     }
@@ -900,6 +990,9 @@ export default class ElementsEngine {
             }
         }
         this._options.onStatus?.('loading')
+        if(this._options.getSettings().source === 'en'){
+            loadRealWords()
+        }
 
         getOcrWorker(this._options.getSettings().source).then(() => {
             if(this._running){
@@ -1142,17 +1235,21 @@ export default class ElementsEngine {
             }
             for(const segment of element.segments){
                 // The place of the segment in the picture that was looked at (the element knows both its places)
-                const box: Region = {
+                const place: Region = {
                     x: element.scan.x + (segment.rect.x - element.rect.x) / element.rect.w * element.scan.w,
                     y: element.scan.y + (segment.rect.y - element.rect.y) / element.rect.h * element.scan.h,
                     w: segment.rect.w / element.rect.w * element.scan.w,
                     h: segment.rect.h / element.rect.h * element.scan.h,
                 }
-                const color = inkColor(pixels, mask.mask, width, height, box, element.polarity)
+                // (a text that leans is looked at straightened)
+                const view = viewOf(mask.mask, width, height, place, element.slope)
+                const colours = view.mask === mask.mask ? pixels : straightPixels(pixels, width, height, place, element.slope ?? 0)
+                const box = view.box
+                const color = inkColor(colours, view.mask, view.width, view.height, box, element.polarity)
                 // The background of the plate follows the picture behind the text (smoothed, now and then): the text is not read again for it
                 const followedAt = Date.now()
                 if(segment.baseAt === undefined || followedAt - segment.baseAt >= BACKGROUND_EVERY_MS){
-                    const behind = backgroundColor(pixels, mask.mask, width, height, box)
+                    const behind = backgroundColor(colours, view.mask, view.width, view.height, box)
                     const letters = segment.ink ?? (cssColor(segment.foreground) as [number, number, number] | null)
                     if(behind !== null && segment.behindRef === undefined){
                         // The first look is the reference: the colours of the reading are kept, only a change of the picture behind the text moves them
@@ -1232,7 +1329,7 @@ export default class ElementsEngine {
             let best: Element | null = null
             let bestDistance = Infinity
             for(const element of this._elements){
-                if(taken.has(element)){
+                if(taken.has(element) || Math.abs((element.slope ?? 0) - (block.slope ?? 0)) > SLOPE_SAME){
                     continue
                 }
                 const same = (inside(rect, element.rect) > 0.6 && inside(element.rect, rect) > 0.4) || (similarSize(rect, element.rect) && distance(rect, element.rect) <= Math.max(0.015, Math.min(rect.h, element.rect.h) * 0.9))
@@ -1246,7 +1343,7 @@ export default class ElementsEngine {
             }
 
             // A text that scrolled: the place says it is another element (or none), the pixels of the letters say whose text it is
-            const scrolled = this._scrolled(best, block.polarity, scan, rect, taken)
+            const scrolled = this._scrolled(best, block.polarity, scan, rect, taken, block.slope)
             let followRect = rect
             let clipped = false
             if(scrolled !== null){
@@ -1275,13 +1372,14 @@ export default class ElementsEngine {
                 best = {
                     id: this._nextId++, rect, scan, polarity: block.polarity, role: block.role, plate: block.plate, panel, score: block.score,
                     seen: 0, missed: 0, state: 'new', dirty: false, dirtySince: now, reading: false, readAt: 0, deadUntil: 0, deadCount: 0,
-                    sig: null, sigSum: 0, segments: [], detected: block.detected === true,
+                    sig: null, sigSum: 0, segments: [], detected: block.detected === true, slope: block.slope,
                 }
                 this._detectWanted = true
                 this._elements.push(best)
             }
             taken.add(best)
-            this._follow(best, followRect, scan, panel, block.role, block.plate, block.polarity, block.score, now, clipped)
+            best.lookSlope = block.foundWith
+            this._follow(best, followRect, scan, panel, block.role, block.plate, block.polarity, block.score, now, clipped, block.slope)
         }
 
         // Elements that were not found this time
@@ -1295,7 +1393,8 @@ export default class ElementsEngine {
                 if(element.state === 'text' && element.sig !== null && element.sigSum > 0){
                     const mask = this._masks[this._polarities.indexOf(element.polarity)]
                     if(mask !== undefined){
-                        const current = cellsOf(mask.mask, width, height, element.scan)
+                        const view = viewOf(mask.mask, width, height, element.scan, element.slope)
+                        const current = cellsOf(view.mask, view.width, view.height, view.box)
                         const difference = coreDifference(element.sig, current.cells)
                         // Not found where it was and the letters there are not its letters: it is gone (a look that comes seldom must not leave a stale plate for several looks)
                         if(current.sum < element.sigSum * 0.5 || difference > 0.55 || (element.missed >= 2 && difference > 0.4)){
@@ -1336,7 +1435,7 @@ export default class ElementsEngine {
      * Is the text at this place (found by the scout) the text of an element that was somewhere else a moment ago (it scrolled), or one that went out
      * of sight earlier (it scrolled back)? Gives that element (a remembered one is put back among the elements), or null when the place is not it.
      */
-    _scrolled(placeBest: Element | null, polarity: Polarity, scan: Region, rect: Region, taken: Set<Element>): { element: Element; edge: 'top' | 'bottom' | null } | null {
+    _scrolled(placeBest: Element | null, polarity: Polarity, scan: Region, rect: Region, taken: Set<Element>, slope = 0): { element: Element; edge: 'top' | 'bottom' | null } | null {
         if((globalThis as any).DLT_NOSCROLL === true){
             return null
         }
@@ -1344,19 +1443,20 @@ export default class ElementsEngine {
         if(mask === undefined){
             return null
         }
-        const { width, height } = this._scanSize
+        const view = viewOf(mask.mask, this._scanSize.width, this._scanSize.height, scan, slope)
+        const { width, height } = view
         const coarse = (element: Element): number => {
             if(element.sig === null || element.sigGrid === undefined || element.sigSum <= 0){
                 return 1
             }
-            const current = cellsOf(mask.mask, width, height, scan, element.sigGrid)
+            const current = cellsOf(view.mask, width, height, view.box, element.sigGrid)
             if(current.sum < element.sigSum * 0.7 || current.sum > element.sigSum * 1.4){
                 return 1
             }
             return coreDifference(element.sig, current.cells)
         }
         // The piece is a part of the line of the element: the edge of a window cuts the line (the letters of the piece are much lower than the letters of the line)
-        const extent = inkExtent(mask.mask, width, height, scan)
+        const extent = inkExtent(view.mask, width, height, view.box)
         const cutOf = (element: Element) => {
             if(extent === null || element.sigPatch === undefined){
                 return false
@@ -1385,12 +1485,12 @@ export default class ElementsEngine {
         const consider = (element: Element, index: number) => {
             const cut = cutOf(element)
             if(taken.has(element) || (element === placeBest && !cut) || element.reading || element.state !== 'text' || element.segments.length === 0 || element.sigPatch === undefined
-                || element.polarity !== polarity || Math.abs(rect.x - element.rect.x) > SCROLL_MAX_DX || Math.abs(rect.y - element.rect.y) > SCROLL_MAX_DY + element.rect.h){
+                || element.polarity !== polarity || Math.abs((element.slope ?? 0) - slope) > SLOPE_SAME || Math.abs(rect.x - element.rect.x) > SCROLL_MAX_DX || Math.abs(rect.y - element.rect.y) > SCROLL_MAX_DY + element.rect.h){
                 return
             }
             if(cut && extent !== null){
-                const top = patchMatchPartial(element.sigPatch, mask.mask, width, height, extent, 'top')
-                const bottom = patchMatchPartial(element.sigPatch, mask.mask, width, height, extent, 'bottom')
+                const top = patchMatchPartial(element.sigPatch, view.mask, width, height, extent, 'top')
+                const bottom = patchMatchPartial(element.sigPatch, view.mask, width, height, extent, 'bottom')
                 const score = Math.max(top, bottom)
                 if(score >= CLIP_PATCH && score > foundScore){
                     found = element
@@ -1403,7 +1503,7 @@ export default class ElementsEngine {
             if(!similarSize(rect, element.rect) || coarse(element) > SCROLL_COARSE){
                 return
             }
-            const score = patchMatch(element.sigPatch, mask.mask, width, height, scan)
+            const score = patchMatch(element.sigPatch, view.mask, width, height, view.box)
             if(score > foundScore){
                 found = element
                 foundScore = score
@@ -1492,7 +1592,8 @@ export default class ElementsEngine {
             if(mask === undefined){
                 continue
             }
-            const current = cellsOf(mask.mask, width, height, element.scan, element.sigGrid)
+            const view = viewOf(mask.mask, width, height, element.scan, element.slope)
+            const current = cellsOf(view.mask, view.width, view.height, view.box, element.sigGrid)
             const difference = coreDifference(element.sig, current.cells)
             result.checked++
             result.differences.push(Math.round(difference * 100) / 100)
@@ -1544,7 +1645,7 @@ export default class ElementsEngine {
     }
 
     /** Big pieces of text that stand on one row, close to each other and about as big, are one piece (a title in several words). */
-    _joinTitles<T extends { x: number; y: number; w: number; h: number; score: number; polarity: Polarity }>(blocks: T[], toScreen: (b: { x: number; y: number; w: number; h: number }) => Region): T[] {
+    _joinTitles<T extends { x: number; y: number; w: number; h: number; score: number; polarity: Polarity; slope?: number }>(blocks: T[], toScreen: (b: { x: number; y: number; w: number; h: number }) => Region): T[] {
         const list = blocks.slice()
         let joined = true
 
@@ -1552,6 +1653,10 @@ export default class ElementsEngine {
             joined = false
             for(let a = 0; a < list.length && !joined; a++){
                 for(let b = a + 1; b < list.length && !joined; b++){
+                    // (the words of a leaning line are together already)
+                    if(list[a].slope !== undefined || list[b].slope !== undefined){
+                        continue
+                    }
                     const first = toScreen(list[a])
                     const second = toScreen(list[b])
                     const high = Math.max(first.h, second.h)
@@ -1573,7 +1678,7 @@ export default class ElementsEngine {
     }
 
     /** An element was found again: its place is followed, and its text pixels say whether it has to be read (again). */
-    _follow(element: Element, rect: Region, scan: Region, panel: Region | undefined, role: BlockRole, plate: boolean, polarity: Polarity, score: number, now: number, clipped = false) {
+    _follow(element: Element, rect: Region, scan: Region, panel: Region | undefined, role: BlockRole, plate: boolean, polarity: Polarity, score: number, now: number, clipped = false, slope?: number) {
         element.missed = 0
         element.seen++
         element.score = Math.max(element.score * 0.9, score)
@@ -1581,6 +1686,10 @@ export default class ElementsEngine {
         element.plate = plate
         element.panel = panel
         element.polarity = polarity
+        // (the slope is measured anew on every look and trembles a little: a small difference is not followed, or the plate would tremble too)
+        if(slope === undefined || element.slope === undefined || Math.abs(slope - element.slope) > 0.015){
+            element.slope = slope
+        }
 
         // A text that moves (it floats in the world): its translation goes with it
         const dx = rect.x - element.rect.x
@@ -1608,7 +1717,8 @@ export default class ElementsEngine {
         if(mask === undefined){
             return
         }
-        const current = cellsOf(mask.mask, this._scanSize.width, this._scanSize.height, scan)
+        const view = viewOf(mask.mask, this._scanSize.width, this._scanSize.height, scan, element.slope)
+        const current = cellsOf(view.mask, view.width, view.height, view.box)
 
         // Is the text still changing (typed letter by letter)?
         const moved = element.lastCells !== undefined && coreDifference(element.lastCells, current.cells) > STILL_DIFF
@@ -1770,6 +1880,12 @@ export default class ElementsEngine {
         return best
     }
 
+    /** The middle of the text of an element, in pixels of the video (a leaning text is turned around it). */
+    _videoMiddle(element: Element, video: HTMLVideoElement, box: { width: number; height: number }, fit: FitMode): number {
+        const whole = videoRectToScreen(video.videoWidth, video.videoHeight, box.width, box.height, fit, { x: 0, y: 0, w: video.videoWidth, h: video.videoHeight })
+        return (element.rect.x + element.rect.w / 2 - whole.x) / Math.max(1e-9, whole.w) * video.videoWidth
+    }
+
     async _readElement(element: Element) {
         const video = this._options.getVideo()
         if(video === null || video.readyState < 2){
@@ -1782,7 +1898,9 @@ export default class ElementsEngine {
         // The text pixels at this moment: this is what is read
         const polarityIndex = this._polarities.indexOf(element.polarity)
         const mask = this._masks[polarityIndex]
-        const current = mask === undefined ? null : cellsOf(mask.mask, this._scanSize.width, this._scanSize.height, element.scan)
+        const slope = element.slope ?? 0
+        const view = mask === undefined ? null : viewOf(mask.mask, this._scanSize.width, this._scanSize.height, element.scan, slope)
+        const current = view === null ? null : cellsOf(view.mask, view.width, view.height, view.box)
 
         // The place of the element a little bigger, so that the edges of the letters are not cut
         const padY = Math.max(0.006, element.rect.h * 0.3)
@@ -1809,7 +1927,19 @@ export default class ElementsEngine {
             element.reading = false
             return
         }
-        context.drawImage(video, source.sx, source.sy, source.sw, source.sh, 0, 0, crop.width, crop.height)
+        // A text that leans is straightened: every column of the picture is moved up or down (the pivot is the middle of the text)
+        const pivot = slope === 0 ? 0 : this._videoMiddle(element, video, box, settings.fit)
+        if(slope === 0){
+            context.drawImage(video, source.sx, source.sy, source.sw, source.sh, 0, 0, crop.width, crop.height)
+        } else {
+            const top = Math.max(0, Math.floor(source.sy - Math.abs(slope) * source.sw))
+            const bottom = Math.min(video.videoHeight, Math.ceil(source.sy + source.sh + Math.abs(slope) * source.sw))
+            const scaleX = crop.width / source.sw
+            const scaleY = crop.height / source.sh
+            context.setTransform(1, -slope * scaleY / scaleX, 0, 1, 0, slope * (pivot - source.sx) * scaleY)
+            context.drawImage(video, source.sx, top, source.sw, bottom - top, 0, (top - source.sy) * scaleY, crop.width, (bottom - top) * scaleY)
+            context.setTransform(1, 0, 0, 1, 0, 0)
+        }
 
         const job: any = {
             canvas: crop,
@@ -1842,6 +1972,10 @@ export default class ElementsEngine {
                 break
             }
             const attempt = await this._toolbox._read(job, polarity, raw)
+            if(attempt !== null){
+                // A speck of the picture that was read as letters: a word that no language has, and the reader is not sure of it
+                attempt.segments = attempt.segments.filter(segment => !isMadeUp(segment.text, attempt.confidence, settings.source))
+            }
             if(attempt !== null && attempt.segments.length > 0){
                 // How much of the place the text that was read covers: a reading of one line out of a paragraph is a poor one
                 const coverage = this._coverage(element, attempt, video, box, settings.fit)
@@ -1877,7 +2011,7 @@ export default class ElementsEngine {
             element.sig = current.cells
             element.sigSum = current.sum
             element.sigGrid = { gx: current.gx, gy: current.gy }
-            element.sigPatch = mask === undefined ? undefined : (patchOf(mask.mask, this._scanSize.width, this._scanSize.height, element.scan) ?? undefined)
+            element.sigPatch = view === null ? undefined : (patchOf(view.mask, view.width, view.height, view.box) ?? undefined)
         }
 
         // A place that only the detector found (a picture, a rock, a pattern that looks like letters) must give a real text: a short word is believed
@@ -1957,7 +2091,7 @@ export default class ElementsEngine {
         const pendingTranslations: Array<Promise<void>> = []
 
         for(const raw of result.segments){
-            const screen = videoRectToScreen(video.videoWidth, video.videoHeight, box.width, box.height, settings.fit, raw.rect)
+            const screen = videoRectToScreen(video.videoWidth, video.videoHeight, box.width, box.height, settings.fit, slope === 0 ? raw.rect : { ...raw.rect, y: raw.rect.y + slope * (raw.rect.x + raw.rect.w / 2 - pivot) })
             const lineHeight = videoRectToScreen(video.videoWidth, video.videoHeight, box.width, box.height, settings.fit, { x: 0, y: 0, w: 0, h: raw.lineHeight }).h
             const template = templateKey(raw.text)
             const same = old.find(segment => !used.has(segment) && (segment.template === template || (!typedFurther(template, segment.template) && isSameReading(template, segment.template))))
@@ -2071,6 +2205,11 @@ export default class ElementsEngine {
     _emit() {
         const settings = this._options.getSettings()
         const results: ElementResult[] = []
+        // The slope on the screen is the slope in the picture, unless the picture is stretched
+        const video = this._options.getVideo()
+        const box = this._options.getBox()
+        const unit = video === null || video.videoWidth <= 0 ? null : videoRectToScreen(video.videoWidth, video.videoHeight, box.width, box.height, settings.fit, { x: 0, y: 0, w: 1, h: 1 })
+        const stretch = unit === null || unit.w <= 0 ? 1 : (unit.h * box.height) / (unit.w * box.width)
 
         for(const element of this._elements){
             if(element.state !== 'text' || element.segments.length === 0){
@@ -2082,6 +2221,7 @@ export default class ElementsEngine {
                 background: segment.background, foreground: segment.foreground, centered: segment.centered, shownAt: segment.shownAt,
                 ...(moving !== undefined ? { motion: moving } : {}),
                 ...(element.clip !== undefined ? { clip: element.clip } : {}),
+                ...(element.slope !== undefined && element.slope !== 0 ? { slope: element.slope * stretch } : {}),
             }))
             results.push({
                 id: element.id,
@@ -2185,7 +2325,7 @@ export default class ElementsEngine {
             results.splice(0, results.length, ...results.filter(item => item.result.segments.length > 0))
         }
 
-        const key = JSON.stringify(results.map(item => [item.id, item.result.translated, item.result.segments.map(segment => [Math.round(segment.rect.x * 1000), Math.round(segment.rect.y * 1000), Math.round(segment.rect.w * 1000), segment.background[0] >> 3, segment.background[1] >> 3, segment.background[2] >> 3, segment.clip === undefined ? 0 : Math.round(segment.clip.y * 1000) * 1000 + Math.round(segment.clip.h * 1000)])]))
+        const key = JSON.stringify(results.map(item => [item.id, item.result.translated, item.result.segments.map(segment => [Math.round(segment.rect.x * 1000), Math.round(segment.rect.y * 1000), Math.round(segment.rect.w * 1000), segment.background[0] >> 3, segment.background[1] >> 3, segment.background[2] >> 3, segment.clip === undefined ? 0 : Math.round(segment.clip.y * 1000) * 1000 + Math.round(segment.clip.h * 1000), Math.round((segment.slope ?? 0) * 100)])]))
         if(key !== this._lastKey){
             this._lastKey = key
             this._options.onResults(results)

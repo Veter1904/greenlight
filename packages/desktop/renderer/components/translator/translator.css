@@ -185,6 +185,13 @@ div.translator-log {
     font-weight: 600;
     line-height: 1.25;
     text-shadow: none;
+    transition: opacity 0.25s ease-out;
+}
+
+/* Nothing new was said for a while: the log fades away slowly (and is back at once with the next line) */
+div.translator-log.translator-log-asleep {
+    opacity: 0;
+    transition: opacity 1.5s ease-in;
 }
 
 div.translator-log p {

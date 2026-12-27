@@ -80,6 +80,8 @@ export interface TranslatedSegment {
     motion?: { vx: number; vy: number; at: number; sustained: boolean };
     // The part of the text that is seen: the edge of its window cuts it (a list that scrolls), and the plate is cut the same way
     clip?: Region;
+    // The text leans: how far it goes down on the screen for every pixel to the right (`rect` is the box of the straightened text, around its middle)
+    slope?: number;
 }
 
 export interface TranslatorResult {

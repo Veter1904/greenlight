@@ -28,8 +28,24 @@ function percentStyle(region: Region): React.CSSProperties {
     return { left: (region.x * 100) + '%', top: (region.y * 100) + '%', width: (region.w * 100) + '%', height: (region.h * 100) + '%' }
 }
 
+// The dialogue log is there while the conversation goes on. When nothing new has come for a while it fades away and the game is seen without it: the
+// time to read the last lines (a longer line stays longer), between these limits
+const LOG_STAY_MS = 6000
+const LOG_STAY_PER_LETTER_MS = 60
+const LOG_STAY_MAX_MS = 15000
+// Lines that came within this time of the last one are read together with it
+const LOG_TOGETHER_MS = 3000
+
+export function logStay(log: LogLine[]): number {
+    const last = log.reduce((latest, line) => Math.max(latest, line.at), 0)
+    const letters = log.filter(line => last - line.at < LOG_TOGETHER_MS).reduce((sum, line) => sum + line.translated.length, 0)
+    return Math.min(LOG_STAY_MAX_MS, LOG_STAY_MS + letters * LOG_STAY_PER_LETTER_MS)
+}
+
 interface TranslatorOverlayProps {
     xPlayer: any;
+    // The bar of the game is open: the log is shown again, so that the player can read what was said
+    menuOpen?: boolean;
 }
 
 let measureContext: CanvasRenderingContext2D | null | undefined
@@ -110,6 +126,11 @@ export function sideLimits(segments: TranslatedSegment[], index: number): { left
         }
     })
     return limits
+}
+
+/** The slope of a text in degrees (downwards to the right is positive, as in CSS). */
+function leanAngle(segment: TranslatedSegment): number {
+    return Math.round(Math.atan(segment.slope ?? 0) * 1800 / Math.PI) / 10
 }
 
 export function segmentStyle(segment: TranslatedSegment, viewport: { width: number; height: number }, autoFont: boolean, fixedSize: number, opacity: number, below?: number, sides?: { left?: number; right?: number }, bounds?: Region): React.CSSProperties {
@@ -198,6 +219,12 @@ export function segmentStyle(segment: TranslatedSegment, viewport: { width: numb
         style.justifyContent = 'flex-start'
     }
 
+    // A text that leans gets a plate that leans in the same way, turned around the middle of the original text
+    if(segment.slope !== undefined && segment.slope !== 0){
+        style.transform = (segment.centered ? 'translateX(-50%) ' : '') + 'rotate(' + leanAngle(segment) + 'deg)'
+        style.transformOrigin = (segment.centered ? '50%' : (originalWidth / 2 + 8) + 'px') + ' ' + (originalHeight / 2) + 'px'
+    }
+
     return style
 }
 
@@ -208,6 +235,7 @@ export function segmentStyle(segment: TranslatedSegment, viewport: { width: numb
  */
 function TranslatorOverlay({
     xPlayer,
+    menuOpen = false,
 }: TranslatorOverlayProps) {
     const { settings, setSettings } = useSettings()
     const { t } = useTranslation()
@@ -296,6 +324,18 @@ function TranslatorOverlay({
             setLog(next)
         }
     }, [])
+
+    // The log wakes up when a line is added or changes (and when it is turned on, moved, or the bar of the game is open), and falls asleep when nothing new comes
+    const logOn = enabled && settings.translator_log === true
+    const [logAwake, setLogAwake] = React.useState(true)
+    React.useEffect(() => {
+        setLogAwake(true)
+        if(!logOn || menuOpen || editingLog){
+            return
+        }
+        const timer = setTimeout(() => setLogAwake(false), logStay(log))
+        return () => clearTimeout(timer)
+    }, [log, logOn, menuOpen, editingLog])
 
     // The text reader runs while the translator is on (one reader per window)
     React.useEffect(() => {
@@ -761,6 +801,7 @@ function TranslatorOverlay({
                     height: (item.segment.rect.h * viewport.height + 10) + 'px',
                     background: 'rgb(' + item.segment.background[0] + ', ' + item.segment.background[1] + ', ' + item.segment.background[2] + ')',
                     borderRadius: '4px',
+                    transform: item.segment.slope === undefined ? undefined : 'rotate(' + leanAngle(item.segment) + 'deg)',
                 }} />
             )) : '' }
 
@@ -768,7 +809,7 @@ function TranslatorOverlay({
                 <div key={item.key} className="translator-segment" style={segmentStyle(item.segment, viewport, autoFont, fixedSize, opacity, nextBelow(all, index), sideLimits(all, index), item.bounds)}>{item.segment.translated}</div>
             )) }
 
-            { (enabled && !editing && !editingLog && settings.translator_log === true) ? <div className="translator-log" style={percentStyle(logRegion(settings.translator_log_region))}>
+            { (logOn && !editing && !editingLog) ? <div className={'translator-log' + (logAwake ? '' : ' translator-log-asleep')} style={percentStyle(logRegion(settings.translator_log_region))}>
                 { logLines() }
             </div> : '' }
 
