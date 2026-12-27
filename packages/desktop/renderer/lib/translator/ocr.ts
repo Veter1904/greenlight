@@ -1,5 +1,6 @@
 import type { Worker } from 'tesseract.js'
 import { ppocrReady, ppocrRecognize } from './ppocr'
+import { mendI } from './lineedges'
 import { isHarmlessReaderRejection, markReaderShutdown } from './readererrors'
 
 // The OCR engine (Tesseract compiled to WebAssembly) and the English language data are bundled with the app
@@ -126,6 +127,13 @@ export interface OcrBox {
     y1: number;
 }
 
+/** One word of a line as the classic reader saw it. */
+export interface OcrWord {
+    text: string;
+    confidence: number;
+    bbox: OcrBox;
+}
+
 export interface OcrLine {
     text: string;
     confidence: number;
@@ -134,6 +142,7 @@ export interface OcrLine {
     // Height of the words of the line (pixels). Unlike the box of the line it does not grow when the reader joins
     // two rows of text into one line.
     wordHeight?: number;
+    words?: OcrWord[];
 }
 
 export interface OcrResult {
@@ -218,7 +227,7 @@ export async function recognizeCanvas(canvas: HTMLCanvasElement, language = 'en'
             currentLayout = layout
         }
 
-        const read = await Promise.race([readCanvas(worker, canvas, maxGap), mine])
+        const read = await Promise.race([readCanvas(worker, canvas, maxGap, language), mine])
         if(read === 'aborted'){
             return NOTHING
         }
@@ -237,7 +246,7 @@ export async function recognizeCanvas(canvas: HTMLCanvasElement, language = 'en'
 // How much reading was done (for the performance report of the Decky plugin)
 export const ocrStats = { reads: 0, ms: 0 }
 
-async function readCanvas(worker: Worker, canvas: HTMLCanvasElement, maxGap: number): Promise<OcrResult> {
+async function readCanvas(worker: Worker, canvas: HTMLCanvasElement, maxGap: number, language: string): Promise<OcrResult> {
     const started = Date.now()
     const result = await track(worker.recognize(canvas, {}, { text: true, blocks: true }))
     ocrStats.reads++
@@ -248,7 +257,9 @@ async function readCanvas(worker: Worker, canvas: HTMLCanvasElement, maxGap: num
     for(const block of result.data.blocks || []){
         for(const paragraph of block.paragraphs || []){
             for(const line of paragraph.lines || []){
-                const words = (line.words || []).filter(word => word.confidence >= MIN_WORD_CONFIDENCE && word.text.trim() !== '')
+                const seen: OcrWord[] = (line.words || []).filter(word => word.confidence >= MIN_WORD_CONFIDENCE && word.text.trim() !== '')
+                    .map(word => ({ text: word.text.trim(), confidence: word.confidence, bbox: word.bbox }))
+                const words = language === 'en' ? mendI(seen) : seen
                 if(words.length === 0){
                     continue
                 }
@@ -271,7 +282,8 @@ async function readCanvas(worker: Worker, canvas: HTMLCanvasElement, maxGap: num
 
                     lines.push({
                         wordHeight: heights[Math.floor((heights.length - 1) * 0.75)],
-                        text: chunk.map(word => word.text.trim()).join(' '),
+                        text: chunk.map(word => word.text).join(' '),
+                        words: chunk,
                         confidence: chunk.reduce((sum, word) => sum + word.confidence, 0) / chunk.length,
                         bbox: {
                             x0: Math.min(...chunk.map(word => word.bbox.x0)),

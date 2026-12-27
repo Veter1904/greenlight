@@ -1,6 +1,8 @@
 import { Region, FitMode, clampRegion, regionToSource, videoRectToScreen, SourceRect } from './geometry'
 import { getOcrWorker, recognizeCanvas, OcrLine } from './ocr'
 import { wordPlausibility } from './ppocr'
+import { trimLine } from './lineedges'
+import { loadRealWords } from './realwords'
 import { inkMasks, inkMasksInSlices } from './ink'
 
 export { inkMasks }
@@ -1131,6 +1133,9 @@ export default class TranslatorEngine {
 
         this._running = true
         this._options.onStatus('loading')
+        if(this._options.getConfig().source === 'en'){
+            loadRealWords()
+        }
 
         getOcrWorker(this._options.getConfig().source).then(() => {
             if(this._running){
@@ -2306,7 +2311,9 @@ export default class TranslatorEngine {
 
         // Clean the lines and drop what is not text
         const lines: Array<{ line: OcrLine; text: string }> = []
-        for(const line of result.lines){
+        const talk = job.config.mode !== 'task' && job.config.fullScreen !== true
+        for(const read of result.lines){
+            const line = talk ? trimLine(read) : read
             if(looksLikeForeignScript(line.text)){
                 continue
             }
