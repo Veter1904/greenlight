@@ -53,10 +53,42 @@ jobs:
           name: flatpak-sources
           path: ./deps-dist/
 
+  quittest:
+    name: "Closing without a crash, wired gamepads"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the tools of the test
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q xvfb dbus
+          version="$(node -p "require('./packages/desktop/package.json').devDependencies.electron")"
+          mkdir "$RUNNER_TEMP/electron" && cd "$RUNNER_TEMP/electron"
+          npm init -y > /dev/null && npm install --no-audit --no-fund "electron@$version"
+          test -x node_modules/electron/dist/electron || node node_modules/electron/install.js
+
+      - name: Close the app while D-Bus goes away
+        run: |
+          cc -O2 -Wall -Werror -shared -fPIC -o "$RUNNER_TEMP/libcalmquit.so" packages/desktop/flatpak/calmquit.c packages/desktop/flatpak/padsplit.c -ldl -lpthread
+          xvfb-run -a bash packages/desktop/flatpak/quit-test/run.sh "$RUNNER_TEMP/electron/node_modules/electron/dist/electron" "$RUNNER_TEMP/libcalmquit.so"
+
+      - name: See a wired Xbox gamepad next to one made by Steam
+        run: |
+          echo 'SUBSYSTEM=="input", MODE="0666"' | sudo tee /etc/udev/rules.d/99-pad-test.rules
+          sudo udevadm control --reload
+          for module in uinput joydev; do
+            sudo modprobe "$module" || { sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"; sudo modprobe "$module"; }
+          done
+          sudo chmod 666 /dev/uinput
+          xvfb-run -a bash packages/desktop/flatpak/pad-test/run.sh "$RUNNER_TEMP/electron/node_modules/electron/dist/electron" "$RUNNER_TEMP/libcalmquit.so"
+
   flatpak:
     name: "Flatpak build"
     runs-on: ubuntu-latest
-    needs: [cachedeps]
+    needs: [cachedeps, quittest]
     # Only this job publishes the release
     permissions:
       contents: write

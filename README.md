@@ -1,5 +1,13 @@
 # Greenlight
 
+> **This fork is the Steam Deck edition** (console-style interface, full gamepad navigation, on-screen translator).
+> [What is different and how to install](DECK.md) · [Latest release](https://github.com/Veter1904/greenlight/releases/latest)
+>
+> **Це збірка для Steam Deck** (інтерфейс у стилі консолі, керування геймпадом, перекладач тексту на екрані).
+> [Чим відрізняється і як встановити](DECK.md#greenlight--збірка-для-steam-deck) · [Останній реліз](https://github.com/Veter1904/greenlight/releases/latest)
+
+The text below is from the original project.
+
 [![Build/Desktop](https://github.com/unknownskl/greenlight/actions/workflows/build_desktop.yml/badge.svg)](https://github.com/unknownskl/greenlight/actions/workflows/build_desktop.yml)
 [![Build/Docs](https://github.com/unknownskl/greenlight/actions/workflows/build_docs.yml/badge.svg)](https://github.com/unknownskl/greenlight/actions/workflows/build_docs.yml)
 

@@ -44,6 +44,10 @@ modules:
       - install -Dm 644 packages/desktop/flatpak/io.github.unknownskl.greenlight.metainfo.xml ${FLATPAK_DEST}/share/metainfo/${FLATPAK_ID}.appdata.xml
       # Bundle app and dependencies
       - cp -a packages/desktop/dist/linux*unpacked /app/main
+      # Lets the app close without a crash when the D-Bus connection goes away first (see calmquit.c), and see every gamepad when
+      # several are virtual devices, as a wired Xbox controller is on newer SteamOS versions (see padsplit.c)
+      - install -d /app/lib
+      - cc -O2 -Wall -Werror -shared -fPIC -o /app/lib/libcalmquit.so packages/desktop/flatpak/calmquit.c packages/desktop/flatpak/padsplit.c -ldl -lpthread
       # Install app wrapper
       - install -Dm755 -t /app/bin/ ../run.sh
     subdir: main
@@ -77,5 +81,6 @@ modules:
           - export LD_LIBRARY_PATH=/app/extralib:${LD_LIBRARY_PATH}
           - echo runtime LD_LIBRARY_PATH = $LD_LIBRARY_PATH
           - echo runtime ARCH = $(uname -m)-$(uname -s | tr '[:upper:]' '[:lower:]')
+          - export ZYPAK_LD_PRELOAD=/app/lib/libcalmquit.so${ZYPAK_LD_PRELOAD:+:$ZYPAK_LD_PRELOAD}
           # The window is made through X11 (the sandbox has no Wayland socket; Electron chooses Wayland by itself in a Wayland session)
           - zypak-wrapper.sh /app/main/greenlight-desktop --ozone-platform=x11 "$@"

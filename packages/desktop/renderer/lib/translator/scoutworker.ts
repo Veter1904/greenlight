@@ -6,10 +6,11 @@ import { analyseScreen } from './scout'
 const scope: any = self
 
 scope.onmessage = (event: MessageEvent) => {
-    const { id, buffer, width, height, polarities, limit } = event.data
+    const { id, buffer, width, height, polarities, limit, slopes, known } = event.data
     try {
-        const result = analyseScreen(new Uint8ClampedArray(buffer), width, height, polarities, limit)
-        scope.postMessage({ id, blocks: result.blocks, masks: result.masks }, result.masks.map(item => item.mask.buffer))
+        const pixels = new Uint8ClampedArray(buffer)
+        const result = analyseScreen(pixels, width, height, polarities, limit, slopes ?? [], known ?? 0)
+        scope.postMessage({ id, blocks: result.blocks, masks: result.masks, pixels }, [...result.masks.map(item => item.mask.buffer), pixels.buffer])
     } catch(error) {
         scope.postMessage({ id, error: String(error) })
     }

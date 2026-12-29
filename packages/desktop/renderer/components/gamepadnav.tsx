@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { useSettings } from '../context/userContext'
 import GamepadNavigator from '../lib/gamepad/navigator'
 import { gamepadState, pushBackHandler } from '../lib/gamepad/state'
-import { DialogRequest, alertDialog, closeCurrentDialog, subscribeDialogs } from '../lib/gamepad/dialog'
+import { DialogRequest, alertDialog, closeCurrentDialog, errorText, subscribeDialogs } from '../lib/gamepad/dialog'
 
 function isStreamPage(): boolean {
     return /(^|\/)stream(\/|$)/.test(window.location.pathname)
@@ -34,7 +34,7 @@ function GamepadNav() {
 
         const nativeAlert = window.alert
         window.alert = (message?: any) => {
-            void alertDialog(String(message ?? ''), okLabelRef.current)
+            void alertDialog(errorText(message), okLabelRef.current)
         }
 
         return () => {

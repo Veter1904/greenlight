@@ -79,6 +79,8 @@ export const defaultSettings = {
     translator_fullscreen: false,
     translator_local_mode: 'smart',
     translator_log: false,
+    // Where the dialogue log is and how big it is (fractions of the screen); changed with the "Log size" button
+    translator_log_region: { x: 0.01, y: 0.09, w: 0.36, h: 0.42 },
     translator_auto_debug: false,
     // Size of the translated text follows the size of the original text (translator_font_size is used when this is off)
     translator_font_auto: true,
