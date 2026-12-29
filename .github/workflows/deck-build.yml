@@ -55,7 +55,7 @@ jobs:
           path: ./deps-dist/
 
   quittest:
-    name: "Closing without a crash"
+    name: "Closing without a crash, wired gamepads"
     runs-on: ubuntu-latest
 
     steps:
@@ -73,8 +73,18 @@ jobs:
 
       - name: Close the app while D-Bus goes away
         run: |
-          cc -O2 -Wall -Werror -shared -fPIC -o "$RUNNER_TEMP/libcalmquit.so" packages/desktop/flatpak/calmquit.c -ldl -lpthread
+          cc -O2 -Wall -Werror -shared -fPIC -o "$RUNNER_TEMP/libcalmquit.so" packages/desktop/flatpak/calmquit.c packages/desktop/flatpak/padsplit.c -ldl -lpthread
           xvfb-run -a bash packages/desktop/flatpak/quit-test/run.sh "$RUNNER_TEMP/electron/node_modules/electron/dist/electron" "$RUNNER_TEMP/libcalmquit.so"
+
+      - name: See a wired Xbox gamepad next to one made by Steam
+        run: |
+          echo 'SUBSYSTEM=="input", MODE="0666"' | sudo tee /etc/udev/rules.d/99-pad-test.rules
+          sudo udevadm control --reload
+          for module in uinput joydev; do
+            sudo modprobe "$module" || { sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"; sudo modprobe "$module"; }
+          done
+          sudo chmod 666 /dev/uinput
+          xvfb-run -a bash packages/desktop/flatpak/pad-test/run.sh "$RUNNER_TEMP/electron/node_modules/electron/dist/electron" "$RUNNER_TEMP/libcalmquit.so"
 
   flatpak:
     name: "Flatpak build"
