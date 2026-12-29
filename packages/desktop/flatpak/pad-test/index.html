@@ -1,0 +1,14 @@
+<!doctype html>
+<h1>pad test</h1>
+<script>
+    // Tells which gamepads have pressed A
+    const seen = {}
+    setInterval(() => {
+        for(const pad of navigator.getGamepads()){
+            if(pad !== null && pad.buttons[0]?.pressed && !seen[pad.id]){
+                seen[pad.id] = true
+                console.log('PRESSED ' + pad.id + ' mapping=' + pad.mapping)
+            }
+        }
+    }, 16)
+</script>
